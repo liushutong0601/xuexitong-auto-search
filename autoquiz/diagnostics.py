@@ -63,6 +63,13 @@ def explain_error(message: str) -> ErrorGuidance:
             "账号或组织单位时间内的请求额度已经用完，自动重试后仍未恢复。",
             "等待 1～2 分钟后点击“重新检测并继续”。软件已自动限速，无需反复快速重启。",
         )
+    if "期末考试" in text:
+        return ErrorGuidance(
+            "期末考试已暂停",
+            text,
+            "查看专用 Edge 中的考试说明、确认弹窗或当前题目。页面就绪后点击“重新检测并继续”。"
+            "若考试已开始，请留意网页倒计时。",
+        )
     if "未检测到学习通小节" in text or "登录" in text or "没有可用标签页" in text:
         return ErrorGuidance(
             "未进入可答题的学习通页面",
@@ -74,6 +81,13 @@ def explain_error(message: str) -> ErrorGuidance:
             "浏览器启动或连接失败",
             text,
             "点击“启动专用浏览器”；若仍失败，关闭软件专用 Edge 窗口后重试，并恢复调试地址 http://127.0.0.1:9222。",
+        )
+    if "页面控件未能在可操作区域" in text or "底部工具栏遮挡" in text:
+        return ErrorGuidance(
+            "网页控件暂时无法点击",
+            text,
+            "保留当前题，检查课程目录、底部工具栏或弹窗是否挡住题号或选项。"
+            "让目标控件露出后点击“重新检测并继续”。",
         )
     if "提交" in text:
         return ErrorGuidance(

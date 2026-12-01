@@ -4,7 +4,7 @@ import unittest
 from threading import Event
 from unittest.mock import patch
 
-from autoquiz.browser import BrowserError
+from autoquiz.browser import BrowserError, BrowserStopped
 from autoquiz.course import CourseWorkflow
 from autoquiz.netacad import NetAcadBrowser
 from tests import test_netacad as fixtures
@@ -259,6 +259,39 @@ class SequentialTests(unittest.TestCase):
             fresh.submit_assessment({1:'B',2:'A',3:'B'})
         self.assertEqual(self.frame.evaluate('submitClicks'),1)
 
+    def test_pending_final_page_reuses_saved_image_question_without_revisiting_it(self):
+        self.prepare_pending_submission()
+        self.frame.evaluate("""() => {
+          const cache=document.createElement('div');
+          cache.style.cssText='position:absolute;top:1200px;left:0;width:100%';
+          document.body.append(cache);
+          for (const number of [1,2]) {
+            showQuestion(number);
+            const widget=article.shadowRoot.querySelector('[sgpulse-type="component"]');
+            const header=document.createElement('div');
+            header.className='component__title-inner';
+            header.textContent='问题 '+number;
+            widget.shadowRoot.prepend(header);
+            if (number===1) {
+              const image=document.createElement('img');
+              image.src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a+1sAAAAASUVORK5CYII=';
+              widget.shadowRoot.querySelector('base-view').shadowRoot.querySelector('.component__body').append(image);
+            }
+            cache.append(widget);
+          }
+          toolbar.style.display='none';
+          finalPage();
+        }""")
+        self.frame.wait_for_function("""() => document.querySelector('mcq-view').shadowRoot
+          .querySelector('base-view').shadowRoot.querySelector('img').naturalWidth > 0""")
+        fresh=NetAcadBrowser(dry_run=False);fresh.page=self.page
+        before=self.frame.evaluate('choiceClicks')
+        with patch.object(fresh, '_go_question', side_effect=AssertionError("cached question was revisited")):
+            flow=CourseWorkflow(fresh,None,dry_run=False)
+            self.assertEqual(flow.run().submitted,1,flow.last_error)
+        self.assertEqual(self.frame.evaluate('[stepSaves,submitClicks,choiceClicks]'),[2,1,before])
+        self.assertTrue(self.frame.locator('#confirm-exam').is_checked())
+
     def test_pending_final_page_in_dry_run_never_checks_or_submits(self):
         self.prepare_pending_submission()
         fresh=NetAcadBrowser(dry_run=True);fresh.page=self.page
@@ -388,6 +421,38 @@ class SequentialTests(unittest.TestCase):
         self.assertEqual(self.frame.evaluate('[stepSaves,submitClicks,round,choiceClicks]'),[5,1,0,before+3])
         self.assertEqual(set(fresh._saved_steps),{1,2,3,4,5})
 
+    def test_only_current_unseen_matching_question_is_solved_when_option_labels_repeat(self):
+        self.load(2)
+        self.adapter.open_assessment()
+        self.adapter.extract_assessment_step(1)
+        self.adapter.fill_answers({1: 'B'})
+        self.adapter.save_assessment_step(1, {1: 'B'})
+        self.frame.evaluate("""() => {
+          const show = showQuestion;
+          window.showQuestion = n => {
+            show(n);
+            if (n === 2) article.shadowRoot.querySelector('object-matching-view').shadowRoot
+              .querySelectorAll('.objectMatching-option-item .category-item-text')
+              .forEach(option => option.textContent = '同名项目');
+          };
+          showQuestion(2);
+        }""")
+        calls = []
+
+        def solve(quiz):
+            calls.append(quiz)
+            return {1: 'A', 2: 'A'}
+
+        fresh = NetAcadBrowser(dry_run=False)
+        fresh.page = self.page
+        flow = CourseWorkflow(fresh, type('Solver', (), {'solve': staticmethod(solve)})(), dry_run=False)
+        self.assertEqual(flow.run().submitted, 1, flow.last_error)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(all('配对类别' in question.stem for question in calls[0].questions))
+        self.assertEqual([option.text for option in calls[0].questions[0].options],
+                         ['同名项目（同名选项 1）', '同名项目（同名选项 2）'])
+        self.assertEqual(self.frame.evaluate('[pairs, stepSaves, submitClicks]'), [['A', 'B'], 2, 1])
+
     def test_saved_prefix_dry_run_only_previews_first_unsaved_question(self):
         fresh=self.prepare_saved_prefix()
         fresh.dry_run=True
@@ -503,3 +568,115 @@ class SequentialTests(unittest.TestCase):
         self.assertEqual(len(solver.calls),3)
         self.assertEqual(self.frame.evaluate('[stepSaves,submitClicks,round]'),[5,2,1])
         self.assertEqual(self.frame.evaluate('choices[1]'),'B')
+
+    def test_retry_waits_for_delayed_start_and_loads_the_new_first_question(self):
+        self.load(2)
+        self.frame.evaluate("""() => {
+          const reset = resetExam;
+          const submit = submitExam;
+          window.startClicks = 0;
+          window.resetExam = () => {
+            document.getElementById('results').style.display = 'none';
+            setTimeout(() => {
+              document.querySelector('nav').style.display = 'none';
+              const start = document.createElement('button');
+              start.textContent = '开始';
+              start.disabled = true;
+              start.onclick = () => {
+                startClicks++;
+                start.remove();
+                setTimeout(() => {
+                  document.querySelector('nav').style.display = '';
+                  reset();
+                }, 250);
+              };
+              document.body.append(start);
+              setTimeout(() => start.disabled = false, 250);
+            }, 250);
+          };
+          window.submitExam = () => {
+            forceScore = round === 0 ? 50 : 100;
+            submit();
+          };
+        }""")
+
+        class RetrySolver(Solver):
+            def solve(inner, quiz):
+                answers = super().solve(quiz)
+                return {1: 'A'} if self.frame.evaluate('question === 1 && round === 0') else answers
+
+        flow = CourseWorkflow(self.adapter, RetrySolver(), dry_run=False, max_retries=1)
+        with patch('autoquiz.netacad._WAIT', 3):
+            self.assertEqual(flow.run().submitted, 1, flow.last_error)
+        self.assertEqual(self.frame.evaluate('[startClicks, round, stepSaves, submitClicks]'), [1, 1, 4, 2])
+
+    def test_stop_during_reset_loading_prevents_clicking_start(self):
+        self.load(2)
+        self.frame.evaluate("""() => {
+          reviewMode = true; unlocked = 2; saved = {1: true, 2: true};
+          renderNav(); finalPage(); toolbar.style.display = 'none';
+          document.getElementById('score').textContent = '50';
+          window.startClicks = 0;
+          window.resetExam = () => {
+            document.getElementById('results').style.display = 'none';
+            document.querySelector('nav').style.display = 'none';
+            setTimeout(() => {
+              const start = document.createElement('button');
+              start.textContent = '开始'; start.onclick = () => startClicks++;
+              document.body.append(start);
+            }, 200);
+          };
+        }""")
+        stop = Event()
+        self.adapter.stop_event = stop
+        self.adapter._last_score = 50
+
+        def stop_while_loading():
+            stop.set()
+            return None
+
+        with patch.object(self.adapter, '_enabled_exam_start', side_effect=stop_while_loading):
+            with self.assertRaises(BrowserStopped):
+                self.adapter.restart_assessment()
+        self.frame.get_by_role('button', name='开始').wait_for()
+        self.assertEqual(self.frame.evaluate('[startClicks, stepSaves, submitClicks]'), [0, 0, 0])
+
+    def test_retry_checks_question_content_before_reusing_an_answer_at_a_different_number(self):
+        self.load(3)
+        self.frame.evaluate("""() => {
+          const show = showQuestion;
+          const submit = submitExam;
+          window.showQuestion = number => {
+            show(number);
+            if (!round || number === 2) return;
+            const root = article.shadowRoot.querySelector('mcq-view').shadowRoot;
+            const stem = root.querySelector('base-view').shadowRoot.querySelector('.component__body');
+            if (number === 1) stem.textContent = '重做时才出现的新题';
+            if (number === 3) {
+              stem.textContent = '本地合成单选题 1';
+              const options = root.querySelectorAll('.mcq__item-text');
+              options[0].textContent = '乙';
+              options[1].textContent = '甲';
+            }
+          };
+          window.submitExam = () => {
+            forceScore = round && choices[1] === 'A' && choices[3] === 'A' ? 100 : 67;
+            submit();
+          };
+        }""")
+
+        calls = []
+
+        class RetrySolver(Solver):
+            def solve(inner, quiz):
+                round_number, step = self.frame.evaluate('[round, question]')
+                calls.append((round_number, step))
+                if (round_number, step) == (1, 1):
+                    self.assertEqual([q.stem for q in quiz.questions], ['重做时才出现的新题'])
+                    return {1: 'A'}
+                return {1: 'A'} if step == 3 else super().solve(quiz)
+
+        flow = CourseWorkflow(self.adapter, RetrySolver(), dry_run=False, max_retries=1)
+        self.assertEqual(flow.run().submitted, 1, flow.last_error)
+        self.assertEqual(calls, [(0, 1), (0, 2), (0, 3), (1, 1)])
+        self.assertEqual(self.frame.evaluate('[choices[1], choices[3], stepSaves, submitClicks]'), ['A', 'A', 6, 2])

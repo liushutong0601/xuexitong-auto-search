@@ -11,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
 
 from autoquiz.gui import MainWindow, TaskWorker
+from autoquiz.models import RunStats
 
 
 class GuiTests(unittest.TestCase):
@@ -19,6 +20,9 @@ class GuiTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self) -> None:
+        credentials = patch('autoquiz.gui.load_api_key', return_value=None)
+        credentials.start()
+        self.addCleanup(credentials.stop)
         self.window = MainWindow()
 
     def tearDown(self) -> None:
@@ -142,6 +146,59 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.window.api_input.echoMode(), QLineEdit.EchoMode.Password)
         self.assertFalse(self.window.api_visibility_button.isEnabled())
 
+    def test_remember_api_keys_survive_reopening_and_can_be_removed_by_provider(self) -> None:
+        stored = {}
+        with (
+            patch('autoquiz.gui.load_api_key', side_effect=stored.get),
+            patch('autoquiz.gui.save_api_key', side_effect=stored.__setitem__),
+            patch('autoquiz.gui.delete_api_key', side_effect=lambda provider: stored.pop(provider, None)),
+        ):
+            self.window.api_input.setText('synthetic-deepseek')
+            self.window.remember_api_key_check.setChecked(True)
+            self.window.provider_input.setCurrentIndex(1)
+            self.assertFalse(self.window.remember_api_key_check.isChecked())
+            self.window.api_input.setText('synthetic-kimi')
+            self.window.remember_api_key_check.setChecked(True)
+            reopened = MainWindow()
+            try:
+                self.assertEqual(reopened.api_input.text(), 'synthetic-deepseek')
+                self.assertTrue(reopened.remember_api_key_check.isChecked())
+                self.assertEqual(reopened.api_input.echoMode(), QLineEdit.EchoMode.Password)
+                reopened.provider_input.setCurrentIndex(1)
+                self.assertEqual(reopened.api_input.text(), 'synthetic-kimi')
+                reopened.remember_api_key_check.setChecked(False)
+                self.assertEqual(stored, {'deepseek': 'synthetic-deepseek'})
+            finally:
+                reopened.close()
+                reopened.deleteLater()
+            self.window.provider_input.setCurrentIndex(0)
+            self.window.remember_api_key_check.setChecked(False)
+            self.assertEqual(stored, {})
+
+    def test_full_score_removes_only_its_own_assessment_log(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch('autoquiz.gui.log_dir', return_value=Path(folder)):
+            worker = TaskWorker('run', {'platform': 'netacad', 'api_key': 'synthetic-secret'})
+            worker._log('连接浏览器')
+            worker._start_assessment_log('course-a/same-exam')
+            worker._log('考试未满分，错误详情 synthetic-secret')
+            pending = worker.current_log_path
+            worker._finish_assessment_log(False)
+            self.assertIn('[已隐藏]', pending.read_text(encoding='utf-8'))
+
+            worker._start_assessment_log('course-b/same-exam')
+            worker._log('考试成绩 100%')
+            completed = worker.current_log_path
+            worker._finish_assessment_log(True)
+            self.assertFalse(completed.exists())
+            self.assertTrue(pending.exists())
+            self.assertEqual(worker.current_log_path, pending)
+            self.assertIn('已清理', worker.log_path.read_text(encoding='utf-8'))
+
+            new_run = TaskWorker('run', {'platform': 'netacad'})
+            new_run._start_assessment_log('course-a/same-exam')
+            new_run._finish_assessment_log(True)
+            self.assertFalse(pending.exists())
+
     def test_netacad_preview_explains_incomplete_exam_and_keeps_window_open(self) -> None:
         self.window.show()
         self.window.platform_input.setCurrentIndex(1)
@@ -188,6 +245,109 @@ class GuiTests(unittest.TestCase):
             start.assert_called_once_with("run")
         self.assertTrue(self.window.test_mode_radio.isChecked())
         self.assertFalse(self.window.real_mode_radio.isChecked())
+
+    def test_final_exam_has_its_own_confirmation_and_stays_open_after_filling(self) -> None:
+        self.window.exam_activity_button.click()
+        self.assertTrue(self.window.test_mode_radio.isChecked())
+        self.assertEqual(self.window.run_button.text(), "预览考试")
+        self.assertEqual(self.window.real_mode_radio.text(), "填写模式")
+        self.window.api_input.setText("synthetic-test-key")
+        self.window.real_mode_radio.setChecked(True)
+        for answer in (QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes):
+            with (
+                self.subTest(answer=answer),
+                patch("autoquiz.gui.QMessageBox.warning", return_value=answer) as warning,
+                patch.object(self.window, "start_task") as start,
+            ):
+                self.window.confirm_and_run()
+                self.assertIn("入场后开始计时", warning.call_args.args[2])
+                self.assertEqual(warning.call_args.args[-1], QMessageBox.StandardButton.No)
+                if answer == QMessageBox.StandardButton.Yes:
+                    start.assert_called_once_with("run")
+                else:
+                    start.assert_not_called()
+        self.window.on_result({"status": "exam_filled"})
+        self.window.on_finished()
+        self.assertFalse(self.window.close_timer.isActive())
+        self.assertIn("网页核对并交卷", self.window.status_label.text())
+
+    def test_exam_detected_in_chapter_mode_switches_to_preview_without_starting_exam(self) -> None:
+        self.window.real_mode_radio.setChecked(True)
+        with (
+            tempfile.TemporaryDirectory() as log_path,
+            patch("autoquiz.gui.log_dir", return_value=Path(log_path)),
+            patch("autoquiz.gui.ensure_debug_edge", return_value="connected"),
+            patch("autoquiz.gui.ChaoxingCourseBrowser") as course_browser,
+            patch("autoquiz.gui.FinalExamBrowser") as exam_browser,
+            patch("autoquiz.gui.DeepSeekSolver") as solver,
+            patch.object(self.window, "start_task") as start,
+        ):
+            course_browser.return_value.__enter__.return_value.page_info.return_value = {
+                "title": "练习考试标题",
+                "url": "https://mooc1.chaoxing.com/exam-ans/exam/test/examcode/examnotes?examId=synthetic",
+            }
+            worker = TaskWorker("run", {
+                "platform": "chaoxing", "provider": "deepseek", "dry_run": False,
+                "cdp_url": "http://127.0.0.1:9222",
+            })
+            worker.task_result.connect(self.window.on_result)
+            worker.run()
+            self.window.on_finished()
+            self.assertEqual(self.window.last_result["status"], "exam_detected")
+            self.assertEqual(self.window.platform_input.currentData(), "chaoxing")
+            self.assertTrue(self.window.exam_activity_button.isChecked())
+            self.assertEqual(self.window._selected_route(), "chaoxing_exam")
+            self.assertTrue(self.window.test_mode_radio.isChecked())
+            self.assertFalse(self.window.real_mode_radio.isChecked())
+            self.assertFalse(self.window.close_timer.isActive())
+            self.assertTrue(self.window.error_group.isHidden())
+            self.assertNotIn("examId", worker.log_path.read_text(encoding="utf-8"))
+            start.assert_not_called()
+            exam_browser.assert_not_called()
+            solver.assert_not_called()
+
+    def test_task_buttons_group_detection_and_exams_by_platform(self) -> None:
+        self.assertEqual(self.window.platform_input.count(), 2)
+        self.assertTrue(self.window.check_activity_button.isChecked())
+        self.window.exam_activity_button.click()
+        self.assertEqual(self.window._selected_route(), 'chaoxing_exam')
+        self.window.platform_input.setCurrentIndex(1)
+        self.assertEqual(self.window.check_activity_button.text(), '小节检测')
+        self.assertEqual(self.window.exam_activity_button.text(), '检查点考试')
+        self.window.check_activity_button.click()
+        self.assertEqual(self.window.activity_by_platform['netacad'], 'check')
+        self.assertEqual(self.window._selected_route(), 'netacad')
+        self.window.platform_input.setCurrentIndex(0)
+        self.assertTrue(self.window.exam_activity_button.isChecked())
+        self.assertEqual(self.window._selected_route(), 'chaoxing_exam')
+
+    def test_verified_netacad_score_shows_switch_prompt_without_retry_or_auto_close(self) -> None:
+        self.window.platform_input.setCurrentIndex(1)
+        self.window.show()
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch('autoquiz.gui.log_dir', return_value=Path(folder)),
+            patch('autoquiz.gui.ensure_debug_edge', return_value='connected'),
+            patch('autoquiz.gui.NetAcadBrowser') as browser,
+            patch('autoquiz.gui.CourseWorkflow') as course,
+        ):
+            browser.return_value.__enter__.return_value.assessment_activity.return_value = 'exam'
+            course.return_value.run.return_value = RunStats(already_completed=1)
+            course.return_value.last_error = ''
+            course.return_value.assessment_complete = True
+            worker = TaskWorker('run', {
+                'platform': 'netacad', 'activity': 'exam', 'provider': 'deepseek',
+                'dry_run': True, 'cdp_url': 'http://127.0.0.1:9222', 'api_key': '', 'model': '',
+            })
+            worker.task_result.connect(self.window.on_result)
+            worker.run()
+            self.window.on_finished()
+            self.assertTrue(course.call_args.kwargs['stop_after_assessment'])
+        self.assertEqual(self.window.last_result['status'], 'assessment_complete')
+        self.assertIn('此项测试已完成（100%）', self.window.status_label.text())
+        self.assertIn('请在浏览器切换', self.window.status_label.text())
+        self.assertTrue(self.window.error_group.isHidden())
+        self.assertFalse(self.window.close_timer.isActive())
 
 
 if __name__ == "__main__":

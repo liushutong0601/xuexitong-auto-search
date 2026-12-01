@@ -7,6 +7,7 @@ from collections.abc import Callable
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from pathlib import Path
 from typing import Protocol
 
 from .answers import answers_match, validate_answers
@@ -42,6 +43,7 @@ class AssessmentReport:
     uncertain_wrong_numbers: tuple[int, ...] = ()
     correct_answers: dict[int, str] = field(default_factory=dict)
     ungraded_numbers: tuple[int, ...] = ()
+    source_wrong_numbers: tuple[int, ...] = ()
 
 
 class CoursePort(Protocol):
@@ -76,6 +78,10 @@ class CourseWorkflow:
         max_scrolls: int = 300,
         stop_event: threading.Event | None = None,
         logger: Callable[[str], None] | None = None,
+        answer_memory_path: Path | None = None,
+        assessment_started: Callable[[str | None], None] | None = None,
+        assessment_finished: Callable[[bool], None] | None = None,
+        stop_after_assessment: bool = False,
     ) -> None:
         if not 0 <= max_retries <= 5:
             raise ValueError("重做次数必须在 0～5 之间")
@@ -87,6 +93,11 @@ class CourseWorkflow:
         self.max_scrolls = max_scrolls
         self.stop_event = stop_event or threading.Event()
         self.logger = logger or (lambda _message: None)
+        self.answer_memory_path = answer_memory_path
+        self.assessment_started = assessment_started or (lambda _scope: None)
+        self.assessment_finished = assessment_finished or (lambda _full_score: None)
+        self.stop_after_assessment = stop_after_assessment
+        self.assessment_complete = False
         self.last_error = ""
         self.preview_ready = False
 
@@ -115,11 +126,15 @@ class CourseWorkflow:
             raise BrowserError("本轮成绩超出 0～100，已暂停。")
         return float(score)
 
-    def _assessment(self, node: CourseNode) -> ChapterResult:
+    def _assessment_memory(self, node, scope):
+        return RetryMemory(self.answer_memory_path if scope is not None else None, scope or node.key,
+                           legacy_assessment=node.key)
+
+    def _assessment(self, node: CourseNode, scope: str | None) -> ChapterResult:
         existing=self._call('resume_review_assessment') if callable(getattr(self.browser,'resume_review_assessment',None)) else None
         if existing is None:
             self._call("open_assessment")
-        memory = RetryMemory()
+        memory = None
         for attempt in range(self.max_retries + 1):
             self._same_node(node)
             recovered=existing is not None and attempt==0
@@ -127,6 +142,8 @@ class CourseWorkflow:
                 quiz,answers,report=existing
                 score=self._score(report)
                 if score==100:
+                    if report.wrong_numbers:
+                        raise BrowserError("满分成绩与错题标记冲突，已暂停。")
                     self.preview_ready=self.dry_run
                     return ChapterResult(node.key,node.title,'completed','页面明确已有满分成绩')
                 if quiz is None or quiz.structural_issues():
@@ -136,6 +153,8 @@ class CourseWorkflow:
                 if missing - set(report.ungraded_numbers):
                     raise BrowserError('已有试卷无法完整复核，未重置。')
             else:
+                if memory is None:
+                    memory = self._assessment_memory(node, scope)
                 quiz, answers = self._answer_round(node, memory)
             self._same_node(node)
             if self.dry_run:
@@ -162,15 +181,20 @@ class CourseWorkflow:
                     len(set(ungraded)) != len(ungraded) or not (set(wrong) | set(ungraded)) <= numbers or
                     set(ungraded) & (set(wrong) | set(review.correct_numbers))):
                 raise BrowserError("错题题号缺失、重复或越界，未开始重做。")
-            memory.learn(quiz,answers,review)
+            if memory is None:
+                memory = self._assessment_memory(node, scope)
+            confirmed = memory.learn(quiz, answers, review)
             if wrong:
-                self.logger("已定位错题：" + "、".join(map(str, wrong)))
+                self.logger("已定位错题：" + "、".join(map(str, review.source_wrong_numbers or wrong)))
             if ungraded:
                 self.logger(f"有 {len(ungraded)} 道题未公开判定，重做时会重新解答尚未确认的题。")
-            if review.correct_answers:
-                self.logger(f"已记住平台解析提供的 {len(review.correct_answers)} 项正确答案。")
+            if confirmed:
+                saved = "保存到本机" if scope is not None and self.answer_memory_path is not None else "记住"
+                self.logger(f"已{saved} {confirmed} 项经平台判定或解析确认的答案。")
             if attempt == self.max_retries:
                 raise BrowserError(f"已达到最多 {self.max_retries} 次重做，仍未满分，停在当前测验。")
+            if self.solver is None and len(memory.prepare(quiz)[1]) != quiz.total:
+                raise SolverError("还有题目没有可复用的答案。请填写答题 API Key 后继续，旧试卷尚未重置。")
             self._same_node(node)
             self._call("restart_assessment")
             # 新轮次重新提取全部题目，只重解尚未明确判对的题，再完整填写和复核。
@@ -201,6 +225,8 @@ class CourseWorkflow:
         answers, issues = validate_answers(prepared, answers)
         if issues:
             raise BrowserError("有效答案不足：" + "；".join(issues))
+        if needed and callable(getattr(self.browser, 'resolve_matching_answers', None)):
+            answers = self._call('resolve_matching_answers', prepared, answers, fixed)
         self._same_node(node)
         self._call("fill_answers", answers)
         if not answers_match(self._call("selected_answers"), answers)[0]:
@@ -275,7 +301,9 @@ class CourseWorkflow:
 
     def run(self) -> RunStats:
         stats = RunStats()
+        self.assessment_complete = False
         visited: set[str] = set()
+        assessment_open = False
         try:
             for _ in range(self.max_nodes):
                 node = self._call("current_node")
@@ -306,7 +334,34 @@ class CourseWorkflow:
                     else:
                         raise BrowserError("阅读滚动达到上限，停在当前节点。")
                 elif node.kind == NodeKind.ASSESSMENT:
-                    stats.add(self._assessment(node))
+                    storage_key = getattr(self.browser, 'assessment_storage_key', None)
+                    scope = self._call('assessment_storage_key', node) if callable(storage_key) else node.key
+                    self.assessment_started(scope)
+                    assessment_open = True
+                    result = self._assessment(node, scope)
+                    verified_grade = result.status in {'completed', 'submitted'}
+                    full_score = verified_grade and not self.dry_run
+                    if full_score and scope is not None and callable(storage_key):
+                        try:
+                            self._same_node(node)
+                            full_score = self._call('assessment_storage_key', node) == scope
+                        except BrowserStopped:
+                            raise
+                        except BrowserError:
+                            full_score = False
+                        if not full_score:
+                            self.logger('已读取满分，当前考试归属无法再次核实，保留了本地记录。')
+                    if full_score and scope is not None and self.answer_memory_path is not None:
+                        try:
+                            self._assessment_memory(node, scope).clear()
+                        except BrowserError:
+                            self.logger('已确认满分，本机答案记忆清理失败，稍后可在结果页重试清理。')
+                    self.assessment_finished(full_score)
+                    assessment_open = False
+                    stats.add(result)
+                    if self.stop_after_assessment and verified_grade:
+                        self.assessment_complete = True
+                        return stats
                     if self.dry_run:
                         return stats  # 保留本轮填写现场，不导航到下一节点。
                 else:
@@ -321,4 +376,7 @@ class CourseWorkflow:
             self.last_error = str(exc)
             stats.errors += 1
             self.logger(f"运行已暂停：{exc}")
+        finally:
+            if assessment_open:
+                self.assessment_finished(False)
         return stats

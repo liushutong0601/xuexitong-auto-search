@@ -37,6 +37,10 @@ def log_dir() -> Path:
     return path
 
 
+def netacad_answer_memory_path() -> Path:
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "AutoQuiz" / "netacad-answers.sqlite3"
+
+
 def edge_profile_dir() -> Path:
     path = app_data_dir() / ("edge-profile" if is_frozen() else ".edge-debug-profile")
     path.mkdir(parents=True, exist_ok=True)

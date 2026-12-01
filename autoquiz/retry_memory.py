@@ -1,10 +1,13 @@
-"""仅在当前测验的内存中关联判定，不保存课程题目或按旧字母套答案。"""
+"""按题目与选项内容关联判定，已确认的答案可以用摘要保存在本机。"""
 from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 from .browser import BrowserError
 from .answers import normalize_answer
@@ -14,13 +17,17 @@ def clean(text):
     return ' '.join(text.split())
 
 
+def digest(text):
+    return hashlib.sha256(text.encode('utf8')).hexdigest()
+
+
 def question_fingerprint(question):
     content = [question.kind.value, clean(question.stem), sorted(clean(o.text) for o in question.options)]
     if question.memory_identity:
         content.append(question.memory_identity)
     if question.screenshot_b64:
         content.append(hashlib.sha256(question.screenshot_b64.encode('ascii')).hexdigest())
-    return hashlib.sha256(json.dumps(content,ensure_ascii=False).encode('utf8')).hexdigest()
+    return digest(json.dumps(content, ensure_ascii=False))
 
 
 def answer_texts(question, answer):
@@ -35,8 +42,69 @@ class Entry:
 
 
 class RetryMemory:
-    def __init__(self):
+    def __init__(self, path: Path | None = None, assessment: str = '', *, legacy_assessment: str | None = None):
         self.entries = {}
+        self._path = path
+        self._assessment = digest(assessment)
+        self._legacy = digest(legacy_assessment) if legacy_assessment and legacy_assessment != assessment else None
+        self._verified = {}
+        if path is not None and path.is_file():
+            try:
+                with closing(sqlite3.connect(path)) as database, database:
+                    self._create_table(database)
+                    self._import_legacy(database)
+                    rows = database.execute('SELECT question, choices FROM verified WHERE assessment = ?',
+                                            (self._assessment,))
+                    self._verified = {key: tuple(choices.split()) for key, choices in rows}
+            except (OSError, sqlite3.Error) as exc:
+                raise BrowserError('无法读取本机答案记忆，请检查应用数据目录。') from exc
+
+    @staticmethod
+    def _create_table(database):
+        database.execute('''CREATE TABLE IF NOT EXISTS verified (
+            assessment TEXT NOT NULL, question TEXT NOT NULL, choices TEXT NOT NULL,
+            PRIMARY KEY (assessment, question)
+        )''')
+
+    def _import_legacy(self, database):
+        if self._legacy is None:
+            return
+        database.execute('CREATE TABLE IF NOT EXISTS scoped_assessments (assessment TEXT PRIMARY KEY)')
+        added = database.execute('INSERT OR IGNORE INTO scoped_assessments VALUES (?)', (self._assessment,))
+        if added.rowcount:
+            database.execute('''INSERT OR IGNORE INTO verified (assessment, question, choices)
+                SELECT ?, question, choices FROM verified WHERE assessment = ?''', (self._assessment, self._legacy))
+
+    def _save_verified(self, updates):
+        if self._path is None or not updates:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self._path)) as database, database:
+                self._create_table(database)
+                self._import_legacy(database)
+                for key, answer in updates.items():
+                    if answer is None:
+                        database.execute('DELETE FROM verified WHERE assessment = ? AND question = ?',
+                                         (self._assessment, key))
+                    else:
+                        database.execute('''INSERT INTO verified (assessment, question, choices) VALUES (?, ?, ?)
+                            ON CONFLICT (assessment, question) DO UPDATE SET choices = excluded.choices''',
+                            (self._assessment, key, ' '.join(answer)))
+        except (OSError, sqlite3.Error) as exc:
+            raise BrowserError('无法保存本机答案记忆，已暂停，未重置。') from exc
+
+    def clear(self):
+        if self._path is not None and self._path.is_file():
+            try:
+                with closing(sqlite3.connect(self._path)) as database, database:
+                    self._create_table(database)
+                    self._import_legacy(database)
+                    database.execute('DELETE FROM verified WHERE assessment = ?', (self._assessment,))
+            except (OSError, sqlite3.Error) as exc:
+                raise BrowserError('无法清理此考试的本机答案记忆。') from exc
+        self._verified.clear()
+        self.entries.clear()
 
     def prepare(self, quiz):
         counts=Counter(question_fingerprint(q) for q in quiz.questions)
@@ -53,6 +121,13 @@ class RetryMemory:
                             excluded.append(''.join(o.letter for o in q.options if clean(o.text) in wrong))
                     if entry.correct and all(t in text_to_letter for t in entry.correct):
                         fixed[q.number]=''.join(o.letter for o in q.options if clean(o.text) in entry.correct)
+            elif counts[key] == 1 and key in self._verified:
+                choices = {digest(clean(option.text)): option.letter for option in q.options}
+                saved = self._verified[key]
+                if len(choices) == len(q.options) and set(saved) <= choices.keys():
+                    answer = normalize_answer(q, ''.join(choices[item] for item in saved))
+                    if answer is not None:
+                        fixed[q.number] = answer
             questions.append(replace(q,retry_context=entry.feedback if entry else '',excluded_answers=tuple(excluded)))
         return replace(quiz,questions=questions),fixed
 
@@ -68,6 +143,7 @@ class RetryMemory:
                 not (correct | wrong) <= answers.keys() or
                 not set(report.correct_answers) <= wrong):
             raise BrowserError('逐题正确与错误判定相互冲突，已暂停。')
+        updates = {}
         for q in quiz.questions:
             if q.number not in correct and q.number not in wrong:
                 continue
@@ -100,3 +176,6 @@ class RetryMemory:
                     if corrected in entry.wrong:
                         raise BrowserError('平台解析与逐题判定相互冲突，已暂停。')
                     entry.correct = corrected
+            updates[key] = tuple(digest(text) for text in entry.correct) if entry.correct else None
+        self._save_verified(updates)
+        return sum(answer is not None for answer in updates.values())

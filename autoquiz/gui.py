@@ -4,7 +4,7 @@ import os
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -31,17 +31,21 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .browser import BrowserError, BrowserStopped, EdgeBrowser
 from .diagnostics import explain_error
-from .kimi import DeepSeekSolver, KimiSolver
-from .runtime import ensure_debug_edge, log_dir, resource_path
+from .final_exam import ChaoxingCourseBrowser, FinalExamBrowser, is_chaoxing_exam_url, run_final_exam
+from .kimi import DeepSeekSolver, KimiSolver, SolverError
+from .runtime import BrowserSetupError, ensure_debug_edge, log_dir, netacad_answer_memory_path, resource_path
 from .workflow import QuizWorkflow
 from .course import CourseWorkflow
+from .credential_store import CredentialStoreError, delete_api_key, load_api_key, save_api_key
 from .netacad import NetAcadBrowser
+from .retry_memory import digest
 from .theme import ChevronComboBox, WINDOW_STYLE
 
 
 PLATFORM_HOMEPAGES = {
     "chaoxing": "https://v8.chaoxing.com/",
     "netacad": "https://www.netacad.com/",
+    "chaoxing_exam": "https://v8.chaoxing.com/",
 }
 
 
@@ -60,23 +64,60 @@ class TaskWorker(QThread):
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.log_path = output_dir / f"run-{timestamp}-{mode}.log"
         self.result_path = output_dir / f"run-{timestamp}-{mode}.json"
-        self.log_message.connect(self._write_log)
+        self._active_assessment_log: Path | None = None
+        self._retained_assessment_log: Path | None = None
 
-    def _write_log(self, message: str) -> None:
-        with self.log_path.open("a", encoding="utf-8") as handle:
+    @property
+    def current_log_path(self) -> Path:
+        return self._active_assessment_log or self._retained_assessment_log or self.log_path
+
+    def _redact(self, message: str) -> str:
+        key = self.config.get("api_key")
+        return message.replace(key, "[已隐藏]") if key else message
+
+    def _log(self, message: str) -> None:
+        message = self._redact(message)
+        path = self._active_assessment_log or self.log_path
+        with path.open("a", encoding="utf-8") as handle:
             handle.write(message + "\n")
+        self.log_message.emit(message)
+
+    def _start_assessment_log(self, scope: str | None) -> None:
+        if scope is None:
+            return
+        folder = self.log_path.parent / "netacad"
+        folder.mkdir(exist_ok=True)
+        self._active_assessment_log = folder / f"{digest(scope)}.log"
+
+    def _finish_assessment_log(self, full_score: bool) -> None:
+        path, self._active_assessment_log = self._active_assessment_log, None
+        if path is None:
+            return
+        if not full_score:
+            self._retained_assessment_log = path
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            self._retained_assessment_log = path
+            self._log("已确认满分，此考试的详情日志暂时无法删除，可在结果页重试清理。")
+        else:
+            if self._retained_assessment_log == path:
+                self._retained_assessment_log = None
+            self._log("已清理本场满分考试的详情日志。")
 
     def stop(self) -> None:
         self.stop_event.set()
 
     def run(self) -> None:
         try:
-            self.log_message.emit(f"运行日志：{self.log_path}")
-            self.log_message.emit("正在检测软件专用 Edge……")
+            self._log(f"运行日志：{self.log_path}")
+            self._log("正在检测软件专用 Edge……")
             platform = self.config.get("platform", "chaoxing")
+            final_exam = platform == "chaoxing_exam"
             homepage = PLATFORM_HOMEPAGES[platform] if self.mode == "launch" else None
             browser_state = ensure_debug_edge(self.config["cdp_url"], start_url=homepage)
-            self.log_message.emit(
+            self._log(
                 "已连接现有专用 Edge。"
                 if browser_state == "connected"
                 else "已自动启动软件专用 Edge，不会修改你的日常浏览器设置。"
@@ -86,54 +127,74 @@ class TaskWorker(QThread):
                 if browser_state == "connected":
                     with EdgeBrowser(self.config["cdp_url"], stop_event=self.stop_event) as browser:
                         browser.open_homepage(homepage)
-                self.log_message.emit(f"平台首页：{homepage}。请登录并进入准备处理的课程小节。")
+                destination = "考试说明页" if final_exam else "准备处理的课程小节"
+                self._log(f"平台首页：{homepage}。请登录并进入{destination}。")
                 self.task_result.emit({"status": "browser_ready"})
                 return
 
             netacad = platform == "netacad"
-            browser_type = NetAcadBrowser if netacad else EdgeBrowser
+            browser_type = FinalExamBrowser if final_exam else (NetAcadBrowser if netacad else ChaoxingCourseBrowser)
             options = {"stop_event": self.stop_event}
             if browser_type is NetAcadBrowser:
                 options["dry_run"] = self.mode != "run" or self.config["dry_run"]
             with browser_type(self.config["cdp_url"], **options) as browser:
-                info = browser.page_info()
                 if netacad:
-                    self.log_message.emit("已连接 NetAcad 课程页面。")
+                    self._log("已连接 NetAcad 课程页面。")
+                elif final_exam:
+                    self._log("已连接学习通考试标签。")
                 else:
-                    self.log_message.emit(f"已连接页面：{info['title']}")
-                    self.log_message.emit(f"页面地址：{info['url']}")
+                    info = browser.page_info()
+                    if is_chaoxing_exam_url(info["url"]):
+                        self.task_result.emit({
+                            "status": "exam_detected",
+                            "summary": "已检测到学习通考试页，切换到期末考试测试模式。",
+                        })
+                        return
+                    self._log(f"已连接页面：{info['title']}")
+                    self._log(f"页面地址：{info['url']}")
 
                 if self.mode == "probe":
                     self.task_result.emit({"status": "connected"})
                     return
 
-                if not netacad and ("chaoxing.com" not in info["url"] or "studentstudy" not in info["url"]):
+                if not (netacad or final_exam) and ("chaoxing.com" not in info["url"] or "studentstudy" not in info["url"]):
                     raise BrowserError(
                         "未检测到学习通小节页面。请在专用 Edge 中登录学习通，"
                         "打开课程并进入准备开始答题的小节。"
                     )
 
                 if self.mode == "analyze":
+                    if final_exam:
+                        current = browser.current_question()
+                        if current:
+                            self._log(
+                                f"考试第 {current['number']}/{current['total']} 题，"
+                                f"{current['kind']}，识别到 {len(current['options'])} 个选项。"
+                            )
+                        else:
+                            self._log("已识别考试说明页或入场确认弹窗。")
+                        self.task_result.emit({"status": "exam_analyzed"})
+                        return
                     if netacad:
                         from .netacad_probe import STRUCTURE_JS
                         node = browser.current_node()
                         structure = browser._frame().evaluate(STRUCTURE_JS)
-                        self.log_message.emit(
+                        self._log(
                             f"节点类型 {node.kind.value}，状态 {node.status}；"
                             f"可见选择控件 {structure['visible_choice_controls']}，"
                             f"配对类别 {structure['visible_matching_categories']}。"
                         )
-                        self.log_message.emit("只读诊断完成，未开始考试、未调用 AI、未填写或提交。")
+                        self._log("只读诊断完成，未开始考试、未调用 AI、未填写或提交。")
                         self.task_result.emit({"status": "analyzed"})
                         return
-                    workflow = QuizWorkflow(browser, solver=None, logger=self.log_message.emit)
+                    workflow = QuizWorkflow(browser, solver=None, logger=self._log)
                     quiz, issues = workflow.analyze_current()
                     if quiz is None:
                         for issue in issues:
-                            self.log_message.emit(issue)
+                            self._log(issue)
                         self.task_result.emit({"status": "no_quiz"})
                         return
-                    self.log_message.emit(
+                    self._log(
                         f"动态题数：{quiz.declared_total}；实际提取：{quiz.total}；题型：{quiz.type_counts}"
                     )
                     for question in quiz.questions:
@@ -142,38 +203,60 @@ class TaskWorker(QThread):
                             if question.screenshot_b64
                             else question.stem[:80]
                         )
-                        self.log_message.emit(
+                        self._log(
                             f"第 {question.number} 题｜{question.kind.value}｜"
                             f"{len(question.options)} 个选项｜{content_status}"
                         )
                     for issue in issues:
-                        self.log_message.emit(f"校验提示：{issue}")
-                    self.log_message.emit("当前章节解析完成，未调用 AI、未填写、未提交。")
+                        self._log(f"校验提示：{issue}")
+                    self._log("当前章节解析完成，未调用 AI、未填写、未提交。")
                     self.task_result.emit({"status": "analyzed", "total": quiz.total})
                     return
 
-                self.log_message.emit(
+                if netacad and self.config.get("activity"):
+                    activity = browser.assessment_activity()
+                    if activity is not None and activity != self.config["activity"]:
+                        label = "检查点考试" if activity == "exam" else "小节检测"
+                        self.task_result.emit({
+                            "status": "activity_mismatch",
+                            "summary": f"当前网页是「{label}」，请切换任务类型或打开对应的网页。",
+                        })
+                        return
+
+                solver_class = (
+                    DeepSeekSolver if self.config.get("provider") == "deepseek" else KimiSolver
+                )
+                solver = None
+                if not netacad or self.config["api_key"] or os.environ.get(solver_class.env_var):
+                    solver = solver_class(
+                        api_key=self.config["api_key"],
+                        model=self.config["model"],
+                        logger=self._log,
+                        stop_event=self.stop_event,
+                    )
+                if final_exam:
+                    result = run_final_exam(browser, solver, dry_run=self.config["dry_run"],
+                                            logger=self._log)
+                    self.task_result.emit(result)
+                    return
+
+                self._log(
                     "运行模式：测试模式，不执行真实提交。"
                     if self.config["dry_run"]
                     else "运行模式：真实提交已开启。"
                 )
-                solver_class = (
-                    DeepSeekSolver if self.config.get("provider") == "deepseek" else KimiSolver
-                )
-                solver = solver_class(
-                    api_key=self.config["api_key"],
-                    model=self.config["model"],
-                    logger=self.log_message.emit,
-                    stop_event=self.stop_event,
-                )
                 workflow_type = CourseWorkflow if netacad else QuizWorkflow
-                workflow_options = ({"max_retries": self.config.get("max_retries", 3)}
-                                    if netacad else {"allow_fill": self.config["allow_fill"]})
+                workflow_options = ({"max_retries": self.config.get("max_retries", 3),
+                                     "answer_memory_path": netacad_answer_memory_path(),
+                                     "assessment_started": self._start_assessment_log,
+                                     "assessment_finished": self._finish_assessment_log,
+                                     "stop_after_assessment": True} if netacad
+                                    else {"allow_fill": self.config["allow_fill"]})
                 workflow = workflow_type(
                     browser,
                     solver,
                     dry_run=self.config["dry_run"],
-                    logger=self.log_message.emit,
+                    logger=self._log,
                     stop_event=self.stop_event,
                     **workflow_options,
                 )
@@ -189,25 +272,39 @@ class TaskWorker(QThread):
                     json.dumps(result_data, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
-                self.log_message.emit(f"章节结果：{self.result_path}")
+                self._log(f"章节结果：{self.result_path}")
                 if self.stop_event.is_set():
                     status = "stopped"
                 else:
                     status = "paused" if workflow.last_error else "finished"
-                    if netacad and not workflow.last_error and workflow.preview_ready:
-                        status = "preview"
+                    if netacad and not workflow.last_error:
+                        if workflow.assessment_complete:
+                            status = "assessment_complete"
+                        elif workflow.preview_ready:
+                            status = "preview"
                 self.task_result.emit(
                     {
                         "status": status,
                         "summary": stats.summary(),
-                        "error": workflow.last_error,
+                        "error": self._redact(workflow.last_error),
                     }
                 )
         except BrowserStopped:
             self.task_result.emit({"status": "stopped"})
         except Exception as exc:
-            self.log_message.emit(f"运行失败：{exc}")
-            self.task_result.emit({"status": "error", "error": str(exc)})
+            message = self._redact(str(exc))
+            if self.config.get("platform") == "chaoxing_exam":
+                if isinstance(exc, SolverError):
+                    status = getattr(exc.__cause__, "status_code", None)
+                    if isinstance(status, int):
+                        message = f"API 调用失败（HTTP {status}）。"
+                    elif not message.startswith(("DeepSeek API 连接失败（", "Kimi API 连接失败（")):
+                        message = "API 未返回可用答案。"
+                elif not isinstance(exc, (BrowserError, BrowserSetupError)):
+                    message = f"未能完成当前操作（{type(exc).__name__}）。"
+                message = "期末考试：" + message
+            self._log(f"运行失败：{message}")
+            self.task_result.emit({"status": "error", "error": message})
 
 
 class MainWindow(QMainWindow):
@@ -266,8 +363,24 @@ class MainWindow(QMainWindow):
         form.setVerticalSpacing(6)
         self.platform_input = ChevronComboBox()
         self.platform_input.addItem("学习通", "chaoxing")
-        self.platform_input.addItem("Cisco NetAcad（网页适配预览）", "netacad")
+        self.platform_input.addItem("Cisco NetAcad", "netacad")
         form.addRow(self._label("课程平台", "fieldLabel", self.platform_input), self.platform_input)
+        self.activity_by_platform = {"chaoxing": "check", "netacad": "exam"}
+        activity_picker = QFrame(objectName="modePicker")
+        activity_layout = QHBoxLayout(activity_picker)
+        activity_layout.setContentsMargins(3, 3, 3, 3)
+        activity_layout.setSpacing(3)
+        self.activity_group = QButtonGroup(self)
+        self.check_activity_button = QPushButton("章节检测")
+        self.exam_activity_button = QPushButton("期末考试")
+        for button in (self.check_activity_button, self.exam_activity_button):
+            button.setProperty("role", "mode")
+            button.setCheckable(True)
+            self.activity_group.addButton(button)
+            activity_layout.addWidget(button, 1)
+        self.check_activity_button.clicked.connect(lambda: self._choose_activity("check"))
+        self.exam_activity_button.clicked.connect(lambda: self._choose_activity("exam"))
+        form.addRow(self._label("任务类型", "fieldLabel"), activity_picker)
         self.provider_input = ChevronComboBox()
         self.provider_input.addItem("DeepSeek", "deepseek")
         self.provider_input.addItem("Kimi（Moonshot AI）", "kimi")
@@ -276,10 +389,20 @@ class MainWindow(QMainWindow):
             "deepseek": os.environ.get("DEEPSEEK_API_KEY", ""),
             "kimi": os.environ.get("MOONSHOT_API_KEY", ""),
         }
+        self.saved_api_keys: dict[str, str] = {}
+        credential_error = ""
+        for provider in self.api_keys:
+            try:
+                saved_key = load_api_key(provider)
+            except CredentialStoreError as exc:
+                credential_error = str(exc)
+                continue
+            if saved_key:
+                self.saved_api_keys[provider] = self.api_keys[provider] = saved_key
         self.api_input = QLineEdit(self.api_keys["deepseek"])
         self.api_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.api_input.setPlaceholderText("填写 DeepSeek 开放平台 API Key")
-        self.api_input.setToolTip("API Key 保存在当前窗口，不写入文件。")
+        self.api_input.setToolTip("可在 Windows 凭据管理器中记住此服务商的 Key。")
         self.api_label = self._label("DeepSeek API Key", "fieldLabel", self.api_input)
         self.api_visibility_button = QToolButton()
         self.api_visibility_button.setText("显示")
@@ -292,6 +415,12 @@ class MainWindow(QMainWindow):
         key_row.addWidget(self.api_visibility_button)
         form.addRow(self._label("模型服务商", "fieldLabel", self.provider_input), self.provider_input)
         form.addRow(self.api_label, key_row)
+        self.remember_api_key_check = QCheckBox("记住此 API Key")
+        self.remember_api_key_check.setChecked(self.current_provider in self.saved_api_keys)
+        self.remember_api_key_check.setToolTip("仅保存在此电脑的 Windows 凭据管理器中。取消勾选会删除已保存的 Key。")
+        self.remember_api_key_check.toggled.connect(self._on_remember_api_key_changed)
+        self.api_input.editingFinished.connect(self._save_remembered_api_key)
+        form.addRow(self.remember_api_key_check)
         self.provider_input.currentIndexChanged.connect(self.on_provider_changed)
         settings_layout.addLayout(form)
         settings_layout.addWidget(self._label("答题模式", "fieldLabel"))
@@ -407,7 +536,7 @@ class MainWindow(QMainWindow):
         utility_layout.addWidget(self.auto_close_check)
         layout.addLayout(utility_layout)
 
-        self.status_label = self._label("真实提交默认关闭。", "secondary")
+        self.status_label = self._label(credential_error or "真实提交默认关闭。", "secondary")
         layout.addWidget(self.status_label)
 
         self.launch_button.clicked.connect(lambda: self.start_task("launch"))
@@ -421,10 +550,10 @@ class MainWindow(QMainWindow):
         self.readme_button.clicked.connect(self.open_readme)
         self.logs_button.clicked.connect(self.open_logs)
         self.advanced_toggle.toggled.connect(self.toggle_advanced)
-        self.platform_input.currentIndexChanged.connect(self.update_mode_guidance)
+        self.platform_input.currentIndexChanged.connect(self._update_activity_picker)
         self.test_mode_radio.toggled.connect(self.update_mode_guidance)
         self.real_mode_radio.toggled.connect(self.update_mode_guidance)
-        self.update_mode_guidance()
+        self._update_activity_picker()
 
     @staticmethod
     def _label(text: str, role: str, buddy: QWidget | None = None) -> QLabel:
@@ -449,13 +578,38 @@ class MainWindow(QMainWindow):
         self.api_visibility_button.setText(action)
         self.api_visibility_button.setAccessibleName(f"{action} API Key")
 
-    def update_mode_guidance(self) -> None:
+    def _selected_route(self) -> str:
         platform = self.platform_input.currentData()
+        return "chaoxing_exam" if platform == "chaoxing" and self.activity_by_platform[platform] == "exam" else platform
+
+    def _choose_activity(self, activity: str) -> None:
+        self.activity_by_platform[self.platform_input.currentData()] = activity
+        self._update_activity_picker()
+
+    def _update_activity_picker(self) -> None:
+        platform = self.platform_input.currentData()
+        netacad = platform == "netacad"
+        self.check_activity_button.setText("小节检测" if netacad else "章节检测")
+        self.exam_activity_button.setText("检查点考试" if netacad else "期末考试")
+        button = self.exam_activity_button if self.activity_by_platform[platform] == "exam" else self.check_activity_button
+        button.setChecked(True)
+        self.test_mode_radio.setChecked(True)
+        self.update_mode_guidance()
+
+    def update_mode_guidance(self) -> None:
+        platform = self._selected_route()
         netacad = platform == 'netacad'
+        final_exam = platform == 'chaoxing_exam'
         preview = self.test_mode_radio.isChecked()
         host = PLATFORM_HOMEPAGES[platform].removeprefix('https://').rstrip('/')
         self.homepage_label.setText(f"浏览器启动页  {host}")
-        if netacad:
+        self.real_mode_radio.setText("填写模式" if final_exam else "真实提交模式")
+        self.analyze_button.setText("诊断：识别考试页面" if final_exam else "诊断：解析当前章节")
+        if final_exam:
+            self.run_button.setText("预览考试" if preview else "开始逐题填写")
+            text = ("说明页只识别入场状态。若已入场，预览当前题。"
+                    if preview else "入场确认后开始计时。逐题填写完成后，请在网页核对并交卷。")
+        elif netacad:
             self.run_button.setText('预览答题（不保存）' if preview else '开始答题并提交')
             text = (
                 'NetAcad 测试模式：逐题考试只预览当前题，不保存、不解锁后续题。'
@@ -472,10 +626,13 @@ class MainWindow(QMainWindow):
 
     def on_provider_changed(self) -> None:
         self.api_visibility_button.setChecked(False)
+        self._save_remembered_api_key()
         self.api_keys[self.current_provider] = self.api_input.text()
         provider = str(self.provider_input.currentData())
         self.current_provider = provider
         self.api_input.setText(self.api_keys.get(provider, ""))
+        with QSignalBlocker(self.remember_api_key_check):
+            self.remember_api_key_check.setChecked(provider in self.saved_api_keys)
         if provider == "deepseek":
             self.model_input.setText("deepseek-flash")
             self.api_label.setText("DeepSeek API Key")
@@ -484,6 +641,32 @@ class MainWindow(QMainWindow):
             self.model_input.setText("kimi-k2.6")
             self.api_label.setText("Kimi API Key")
             self.api_input.setPlaceholderText("填写 Moonshot AI 开放平台 API Key")
+
+    def _save_remembered_api_key(self) -> None:
+        if self.remember_api_key_check.isChecked():
+            self._update_saved_api_key(self.api_input.text().strip())
+
+    def _on_remember_api_key_changed(self, checked: bool) -> None:
+        if checked:
+            self._save_remembered_api_key()
+        else:
+            self._update_saved_api_key("")
+
+    def _update_saved_api_key(self, key: str) -> None:
+        provider = self.current_provider
+        if key == self.saved_api_keys.get(provider, ""):
+            return
+        try:
+            if key:
+                save_api_key(provider, key)
+                self.saved_api_keys[provider] = key
+            else:
+                delete_api_key(provider)
+                self.saved_api_keys.pop(provider, None)
+        except CredentialStoreError as exc:
+            with QSignalBlocker(self.remember_api_key_check):
+                self.remember_api_key_check.setChecked(provider in self.saved_api_keys)
+            self.status_label.setText(str(exc))
 
     def append_log(self, message: str) -> None:
         cursor = QTextCursor(self.log_output.document())
@@ -504,11 +687,22 @@ class MainWindow(QMainWindow):
         scrollbar.setValue(scrollbar.maximum())
 
     def confirm_and_run(self) -> None:
-        if not self.api_input.text().strip():
+        if not self.api_input.text().strip() and self.platform_input.currentData() != "netacad":
             provider_name = "DeepSeek" if self.current_provider == "deepseek" else "Kimi"
             QMessageBox.information(self, "缺少 API Key", f"请先填写 {provider_name} API Key。")
             return
         if self.real_mode_radio.isChecked():
+            if self._selected_route() == "chaoxing_exam":
+                answer = QMessageBox.warning(
+                    self, "确认期末考试入场与填写",
+                    "请先在专用 Edge 阅读考试说明。继续后，软件会勾选同意、确认入场并逐题填写。"
+                    "入场后开始计时，到期时平台可能自动交卷。\n确定继续吗？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self.start_task("run")
+                return
             extra = (
                 f"\nNetAcad 会启动计时考试，未满分时最多再重做 {self.retries_input.value()} 次。"
                 "逐题解锁考试会先保存当前题，再解锁下一题；测试模式不会执行单题保存。"
@@ -533,8 +727,10 @@ class MainWindow(QMainWindow):
         self.last_result = {}
         self.last_task_mode = mode
         self.error_group.setVisible(False)
+        self._save_remembered_api_key()
         config = {
-            "platform": self.platform_input.currentData(),
+            "platform": self._selected_route(),
+            "activity": self.activity_by_platform[self.platform_input.currentData()],
             "max_retries": self.retries_input.value(),
             "cdp_url": self.cdp_input.text().strip(),
             "provider": self.provider_input.currentData(),
@@ -568,9 +764,12 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(running and mode == "run")
         self.provider_input.setEnabled(not running)
         self.platform_input.setEnabled(not running)
+        self.check_activity_button.setEnabled(not running)
+        self.exam_activity_button.setEnabled(not running)
         self.retries_input.setEnabled(not running)
         self.api_input.setEnabled(not running)
         self.api_visibility_button.setEnabled(not running)
+        self.remember_api_key_check.setEnabled(not running)
         if running:
             self.api_visibility_button.setChecked(False)
         self.model_input.setEnabled(not running)
@@ -597,6 +796,14 @@ class MainWindow(QMainWindow):
         self.last_result = result
         if result.get("summary"):
             self.append_log(result["summary"])
+        if result.get("status") == "exam_detected":
+            self.platform_input.setCurrentIndex(self.platform_input.findData("chaoxing"))
+            self._choose_activity("exam")
+            self.error_group.setVisible(False)
+        if result.get("status") == "assessment_complete":
+            self.append_log("此项测试已完成（100%），请切换到下一项。")
+        if result.get("status") in {"activity_mismatch", "assessment_complete"}:
+            self.error_group.setVisible(False)
         if result.get('status') == 'preview':
             self.append_log('本次仅完成测试预览，未完成整份测验。'
                             '逐题考试需要保存当前题才能解锁下一题；'
@@ -632,12 +839,21 @@ class MainWindow(QMainWindow):
         self.set_controls_running(False)
         status = self.last_result.get("status")
         status_messages = {
-            "browser_ready": "请在专用浏览器登录并进入起始小节，然后按所选模式运行。",
+            "browser_ready": ("请在专用浏览器登录并打开期末考试说明页。"
+                              if self._selected_route() == "chaoxing_exam"
+                              else "请在专用浏览器登录并进入起始小节，然后按所选模式运行。"),
+            "activity_mismatch": str(self.last_result.get("summary") or "请切换任务类型或打开对应的网页。"),
+            "assessment_complete": "此项测试已完成（100%），请在浏览器切换到下一项。",
             "connected": "浏览器连接正常。",
             "analyzed": "章节解析完成，未调用 AI、未填写、未提交。",
             "no_quiz": "当前小节未识别到章节测验，可开始自动答题继续查找。",
             "finished": "全部小节处理完成。",
             "preview": "测试预览完成，未完成整份测验。请保留当前页面；要继续全部题目，选择“真实提交模式”，再点击“开始答题并提交”并确认。",
+            "exam_detected": "已切换到期末考试。可先预览，或阅读考试说明后选择填写模式。",
+            "exam_analyzed": "考试页面识别完成。",
+            "exam_ready": "考试说明页已识别。阅读说明后，可选择填写模式。",
+            "exam_preview": "当前题预览完成，请查看运行日志。",
+            "exam_filled": "已复核本次填写范围，请在考试网页核对并交卷。",
             "paused": "任务已暂停，请按错误提示处理后继续。",
             "stopped": "已按你的要求停止，软件保持打开。",
             "error": "运行失败，请按错误提示处理。",
@@ -647,7 +863,12 @@ class MainWindow(QMainWindow):
             "browser_ready": "浏览器已就绪",
             "connected": "浏览器已就绪",
             "finished": "已完成",
+            "assessment_complete": "此项已完成",
             "preview": "预览完成",
+            "exam_detected": "考试页已识别",
+            "exam_ready": "考试页已就绪",
+            "exam_preview": "预览完成",
+            "exam_filled": "待网页交卷",
             "stopped": "已停止",
         }
         if status in {"paused", "error"}:
@@ -655,6 +876,7 @@ class MainWindow(QMainWindow):
         else:
             self._set_activity(activity.get(status, "就绪"))
         if self.worker is not None:
+            self.last_log_path = self.worker.current_log_path
             self.worker.deleteLater()
             self.worker = None
 
@@ -671,8 +893,9 @@ class MainWindow(QMainWindow):
         self.status_label.setText("错误信息已复制。")
 
     def open_current_log(self) -> None:
-        if self.last_log_path and self.last_log_path.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.last_log_path)))
+        path = self.worker.current_log_path if self.worker is not None else self.last_log_path
+        if path and path.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         else:
             self.open_logs()
 
@@ -702,6 +925,7 @@ class MainWindow(QMainWindow):
             self.stop_button.setEnabled(False)
             event.ignore()
             return
+        self._save_remembered_api_key()
         event.accept()
 
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import unittest
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from autoquiz.answers import normalize_answer
@@ -47,6 +49,19 @@ class RetryMemoryTests(unittest.TestCase):
         q=self.memory.prepare(self.quiz)[0].questions[0]
         self.assertEqual(q.excluded_answers,())
         self.assertIn('配对组',q.retry_context)
+
+    def test_saved_correction_is_reused_after_reopening_and_removed_if_later_disproved(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'answers.sqlite3'
+            memory = RetryMemory(path, 'fixture-quiz')
+            memory.learn(self.quiz, {1:'A'}, AssessmentReport(60, (1,), reviewed=True, correct_answers={1:'B'}))
+            self.quiz.questions[0].options = [Option('A', '乙'), Option('B', '甲')]
+            reopened = RetryMemory(path, 'fixture-quiz')
+            self.assertEqual(reopened.prepare(self.quiz)[1], {1:'A'})
+            self.assertEqual(RetryMemory(path, 'different-quiz').prepare(self.quiz)[1], {})
+            self.assertNotIn('乙'.encode('utf8'), path.read_bytes())
+            reopened.learn(self.quiz, {1:'A'}, AssessmentReport(60, (1,), reviewed=True))
+            self.assertEqual(RetryMemory(path, 'fixture-quiz').prepare(self.quiz)[1], {})
 
     def test_duplicate_or_different_image_questions_do_not_share_negative_answers(self):
         self.quiz.questions[0].screenshot_b64='YWJj'

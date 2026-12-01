@@ -7,7 +7,9 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass, replace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from .browser import BrowserError, EdgeBrowser
 from .course import AssessmentReport, CourseNode, NodeKind
@@ -26,6 +28,26 @@ _RESET = re.compile(r'^(?:重置|Reset)$', re.I)
 _DROPDOWN_ROW = '.matching__widget > matching-dropdown-view.matching__item_main'
 _DROPDOWN_BUTTON = 'button.dropdown__btn[aria-haspopup="listbox"]'
 _DROPDOWN_OPTION = '.dropdown__list[role="listbox"] > .dropdown__item[role="option"]'
+_ASSESSMENT_CLICK_POINT_JS = r"""
+el => {
+  const rect = el.getBoundingClientRect();
+  const left = rect.left + el.clientLeft, top = rect.top + el.clientTop;
+  const fractions = [0.5, 0.25, 0.75, 0.1, 0.9];
+  for (const yFraction of fractions) for (const xFraction of fractions) {
+    const x = left + el.clientWidth * xFraction, y = top + el.clientHeight * yFraction;
+    let hit = document.elementFromPoint(x, y);
+    while (hit?.shadowRoot) {
+      const nested = hit.shadowRoot.elementFromPoint(x, y);
+      if (!nested || nested === hit) break;
+      hit = nested;
+    }
+    for (let node = hit; node; node = node.assignedSlot || node.parentElement || node.getRootNode()?.host) {
+      if (node === el) return {x: x - left, y: y - top};
+    }
+  }
+  return null;
+}
+"""
 
 # 这些辅助函数仅遍历 DOM 和 Shadow DOM。未读取 JS 模型或存储。
 _DOM_HELPERS = f"const isQuestion = el => el.matches('{_QUESTION_COMPONENT}');" + r"""
@@ -100,7 +122,7 @@ _DROPDOWN_JS = f"""
   });
 """
 
-_WIDGET_JS = "el => {" + _DOM_HELPERS + r"""
+_WIDGET_JS = "(el, captureImage=false) => {" + _DOM_HELPERS + r"""
   const nodes = deep(el);
 """ + _DROPDOWN_JS + r"""
   const body = nodes.filter(e => e.matches('.component__body') && visible(e)).map(text).join(' ');
@@ -141,10 +163,37 @@ _WIDGET_JS = "el => {" + _DOM_HELPERS + r"""
   const resources = nodes.filter(e => e.matches('a[href]') && /\.(pka|pkt)(?:[?#]|$)/i.test(e.getAttribute('href')||''))
     .map(e => e.getAttribute('href').split(/[?#]/, 1)[0]).sort();
   const imgs = nodes.filter(e => e.matches('.component__body img, .component__graphic img') && visible(e));
+  let imagePng = '';
+  if (captureImage && imgs.length === 1) {
+    const img = imgs[0], {naturalWidth: w, naturalHeight: h} = img;
+    if (img.complete && w && h && w * h <= 4000000) {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0);
+        imagePng = canvas.toDataURL('image/png').split(',', 2)[1] || '';
+      } catch (_) {
+        // Some external images permit display but disallow pixel reads.
+      }
+    }
+  }
   return {id:el.getAttribute('modelid'), tag:el.tagName, stem:body, options, categories, matches, dropdowns, tableRows,
-    images:imgs.length, imagesReady:imgs.every(e=>e.complete && e.naturalWidth>0),
+    images:imgs.length, imagesReady:imgs.every(e=>e.complete && e.naturalWidth>0), imagePng,
     resources, submitted, correct, wrong, feedback:feedback.map(text).join(' '), pairRows,
     disabled:states.includes('is-disabled'), correctTexts:markedCorrect.map(o=>o.text)};
+}
+"""
+
+_READ_WIDGET_WITH_IMAGE = selection_guard.guarded_reader(f'el => ({_WIDGET_JS})(el, true)')
+_RESULT_WIDGETS_JS = "() => {" + _DOM_HELPERS + f"const read = ({_WIDGET_JS});" + r"""
+  return deep(document).filter(el => isQuestion(el) && visible(el)).map(el => {
+    const numbers = deep(el).filter(e => e.matches('.component__title-inner') && visible(e))
+      .map(e => text(e).match(/(?:问题|Question)\s*(\d+)\s*$/i)).filter(Boolean)
+      .map(match => Number(match[1]));
+    if (numbers.length !== 1) return null;
+    return {number: numbers[0], raw: read(el, true)};
+  });
 }
 """
 
@@ -196,6 +245,7 @@ class _Binding:
     category_ids: tuple[str | None, ...] = ()
     dropdown_row: int | None = None
     dropdown_rows: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    option_ids: tuple[str, ...] = ()
 
 
 class NetAcadBrowser(EdgeBrowser):
@@ -359,11 +409,40 @@ class NetAcadBrowser(EdgeBrowser):
               return [...new Set(totals)];
             }""")
 
-    def _exam_start_available(self):
-        starts = self._frame().get_by_role("button", name=re.compile(r"^(?:开始|Start)$", re.I))
+    def _exam_start(self):
+        starts = [b for b in self._frame().get_by_role("button", name=re.compile(r"^(?:开始|Start)$", re.I)).all()
+                  if b.evaluate('el => {' + _DOM_HELPERS + 'return inViewport(el);}')]
+        if not starts:
+            return None
         totals = self._declared_totals()
-        return any(b.evaluate('el => {' + _DOM_HELPERS + 'return inViewport(el);}')
-                   for b in starts.all()) and len(totals) == 1 and totals[0] > 0
+        if len(totals) != 1 or totals[0] <= 0:
+            return None
+        if len(starts) != 1:
+            raise BrowserError("考试开始入口不唯一，已暂停。")
+        return starts[0]
+
+    def _enabled_exam_start(self):
+        start = self._exam_start()
+        if start is not None and start.is_enabled() and not {'disabled', 'is-disabled'} & set(
+                (start.get_attribute('class') or '').split()):
+            return start
+        return None
+
+    def _new_first_question_ready(self):
+        if self._result() is not None or self._has_results_navigation() or self._confirmation() is not None:
+            return False
+        first = self._nav_snapshot().get(1)
+        if first is None or self._answered_navigation({1: first}):
+            return False
+        return self._frame().evaluate('() => {' + _DOM_HELPERS + f'const read = ({_WIDGET_JS});' + r'''
+          const shown = deep(document).filter(inViewport);
+          const widgets = shown.filter(isQuestion);
+          if(widgets.length !== 1 || read(widgets[0]).submitted) return false;
+          const number = e => text(e).match(/(?:问题|Question)\s*(\d+)\s*$/i)?.[1];
+          const inner = deep(widgets[0]).filter(e=>visible(e)&&e.matches('.component__title-inner')).map(number).filter(Boolean);
+          if(inner.length) return inner.every(n=>n==='1');
+          return shown.some(e=>e.matches('.block__title-inner')&&number(e)==='1');
+        }''')
 
     def _directory_status(self, title: str) -> str:
         # 同一模块的 submodule-button ID 会重复，使用实际标题逐项精确匹配。
@@ -384,6 +463,12 @@ class NetAcadBrowser(EdgeBrowser):
             raise BrowserError("无法唯一确定当前选中的考试目录项，请停在目标考试页面后重试。")
         return item
 
+    def assessment_storage_key(self, node):
+        course_ids = parse_qs(urlsplit(self._require_page().url).query).get('id', [])
+        if len(course_ids) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]+', course_ids[0]):
+            return None
+        return f'netacad:{course_ids[0]}:{node.key}'
+
     def _completion_status(self, node):
         if node.key.startswith('netacad-exam:'):
             item = self._exam_directory()
@@ -394,7 +479,7 @@ class NetAcadBrowser(EdgeBrowser):
 
     def current_node(self) -> CourseNode:
         frame = self._frame()
-        if self._nav() or self._exam_start_available():
+        if self._nav() or self._exam_start() is not None:
             item = self._exam_directory()
             title, status = item['title'], item['status']
             # 已完成的考试也可能未满分，启动时不依据该绿勾跳过考试。
@@ -413,6 +498,19 @@ class NetAcadBrowser(EdgeBrowser):
         if kind==NodeKind.ASSESSMENT and status=='completed':
             status='pending'  # 测验的目录绿勾不代表百分百正确。
         return CourseNode(task["id"], title, kind, status)
+
+    def assessment_activity(self) -> str | None:
+        node = self.current_node()
+        if node.kind != NodeKind.ASSESSMENT or self._result() == 100:
+            return None
+        if re.search(r'检查点考试|期末考试|\b(?:Checkpoint|Final)\s+Exam\b', node.title, re.I):
+            return 'exam'
+        if re.search(r'小节检测|章节检测|章节测验|单元测验|检查您的理解|Check\s+Your\s+Understanding|Module\s+Quiz|Knowledge\s+Check',
+                     node.title, re.I):
+            return 'check'
+        if not node.key.startswith('netacad-exam:'):
+            return 'check'
+        return None
 
     def _scope(self):
         frame = self._frame()
@@ -456,8 +554,60 @@ class NetAcadBrowser(EdgeBrowser):
         classes = (visible[0].get_attribute("class") or "").split()
         if {"disabled", "is-disabled"} & set(classes):
             raise BrowserError("页面按钮尚不可用，已暂停。")
-        visible[0].click(timeout=4000)
+        target = visible[0]
+        try:
+            if "block-button" in classes or "mcq__item" in classes:
+                self._click_assessment_control(target)
+            else:
+                target.click(timeout=4000)
+        except PlaywrightTimeoutError as exc:
+            raise BrowserError("页面控件未能在可操作区域完成点击，已暂停。请查看网页是否有覆盖层。") from exc
         self._check_stopped()
+
+    def _click_assessment_control(self, target):
+        def layout_blocks_pointer(error):
+            details = str(error)
+            return "intercepts pointer events" in details and any(blocker in details for blocker in (
+                "split-pane-pane", "search-course-outline", "assessment-toolbar-view", "secure-toolbar-container",
+            ))
+
+        try:
+            # Trial performs actionability checks without sending any mouse clicks.
+            target.click(trial=True, timeout=1200)
+        except PlaywrightTimeoutError as exc:
+            if not layout_blocks_pointer(exc):
+                raise
+            self._check_stopped()
+            target.evaluate("el => el.scrollIntoView({block:'center', inline:'center', behavior:'instant'})")
+            position = target.evaluate(_ASSESSMENT_CLICK_POINT_JS)
+            self._check_stopped()
+            if position is not None:
+                try:
+                    target.click(position=position, trial=True, timeout=1200)
+                except PlaywrightTimeoutError as position_error:
+                    if not layout_blocks_pointer(position_error):
+                        raise
+                else:
+                    self._check_stopped()
+                    target.click(position=position, timeout=4000)
+                    return
+            # Fixed toolbars can overlap the final option even at the end of the scroll range.
+            self._check_stopped()
+            if target.evaluate("el => el.matches('button.block-button')"):
+                target.press("Enter", timeout=1500)
+                return
+            selected = target.get_attribute("aria-checked")
+            if selected not in {"true", "false"} or not target.evaluate(
+                "el => el.matches('[role=radio],[role=checkbox]') && el.tabIndex >= 0"
+            ):
+                raise
+            self._check_stopped()
+            target.press("Space", timeout=1500)
+            self._wait(lambda: target.get_attribute("aria-checked") == ("false" if selected == "true" else "true"),
+                       "选项被底部工具栏遮挡，键盘选择后状态仍未变化。请在网页上检查当前题。")
+            return
+        self._check_stopped()
+        target.click(timeout=4000)
 
     def open_assessment(self) -> None:
         self._check_course_relaunch()
@@ -466,6 +616,14 @@ class NetAcadBrowser(EdgeBrowser):
             if score == 100:
                 raise BrowserError("当前测验已显示 100% 成绩，无需重复提交。请进入下一待完成节点继续。")
             raise BrowserError("当前测验已有成绩，请查看解析或在平台重置新轮次后继续，不能重复提交旧试卷。")
+        self._clear_assessment_round()
+        if not self._nav_snapshot() and self._exam_start() is not None:
+            if self.dry_run:
+                raise BrowserError("考试尚未开始。测试模式不会启动计时考试；请先确认运行模式。")
+            start = self._wait(self._enabled_exam_start, "考试的开始按钮尚未可用，已暂停。")
+            self._start_assessment(start)
+
+    def _clear_assessment_round(self):
         self._sequential_total = None
         self._saved_steps.clear()
         self._step_attempted.clear()
@@ -474,17 +632,12 @@ class NetAcadBrowser(EdgeBrowser):
         self._native_total = None
         self._deferred_prefix_count = 0
         self._review_nav_total = None
-        frame = self._frame()
-        starts = [b for b in frame.get_by_role("button", name=re.compile(r"^(?:开始|Start)$", re.I)).all()
-                  if b.evaluate('el => {' + _DOM_HELPERS + 'return inViewport(el);}')]
-        if starts:
-            if self.dry_run:
-                raise BrowserError("考试尚未开始。测试模式不会启动计时考试；请先确认运行模式。")
-            if len(starts) != 1:
-                raise BrowserError("考试开始入口不唯一，已暂停。")
-            self._click(starts[0])
-            self._wait(lambda: self._nav() or None, "考试开始后题目导航尚未加载完整，已暂停。")
         self._last_score = None
+
+    def _start_assessment(self, start):
+        self._click(start)
+        self._wait(self._new_first_question_ready, "考试开始后第 1 题尚未加载完整，已暂停。")
+        self._nav()
 
     def _final_navigation(self):
         # 辅助名称可能是“已选中提交页面”，按钮可见文字才是稳定的页面名称。
@@ -602,6 +755,26 @@ class NetAcadBrowser(EdgeBrowser):
             return True
         raise BrowserError("无法核实本轮结果或逐题解析入口，已暂停，未重置。")
 
+    def _result_widgets(self, score):
+        """Use a complete set of already rendered grades from the current results page."""
+        if score is None or self._result() != score:
+            return None
+        numbers = set(self._nav())
+        if not numbers:
+            return None
+        self._check_stopped()
+        rows = self._frame().evaluate(_RESULT_WIDGETS_JS)
+        self._check_stopped()
+        if len(rows) != len(numbers) or any(row is None for row in rows):
+            return None
+        by_number = {row['number']: row['raw'] for row in rows}
+        if set(by_number) != numbers or len({raw['id'] for raw in by_number.values()}) != len(numbers):
+            return None
+        if any(not self._widget_ready(raw) or not (raw['correct'] or raw['wrong']) or
+               (raw['images'] and not raw['imagePng']) for raw in by_number.values()):
+            return None
+        return by_number if self._result() == score else None
+
     def _check_course_relaunch(self):
         warning = self._frame().locator('notify-view').get_by_text(re.compile(
             r'请重新启动课程以记录您的进度|(?:please\s+)?relaunch (?:the|your) course to record your progress',
@@ -622,6 +795,11 @@ class NetAcadBrowser(EdgeBrowser):
         if score==100:
             self._last_score=100
             return None,{},AssessmentReport(100,reviewed=True)
+        cached = self._result_widgets(score)
+        if cached:
+            recovered = self._resume_cached_review(score, cached)
+            if recovered is not None:
+                return recovered
         use_result_navigation = self._open_review()
         quiz=self.extract_assessment()
         if quiz.structural_issues():
@@ -640,6 +818,21 @@ class NetAcadBrowser(EdgeBrowser):
         if missing - set(report.ungraded_numbers):
             raise BrowserError('已判定题目的原选项不完整，未重置。')
         return quiz,answers,report
+
+    def _resume_cached_review(self, score, cached):
+        questions, bindings = [], {}
+        for number, raw in sorted(cached.items()):
+            self._check_stopped()
+            self._append_widget(number, raw, raw['imagePng'], questions, bindings)
+        quiz = Quiz(len(questions), dict(Counter(q.kind.value for q in questions)), questions)
+        actual = {number: self._selected(cached[binding.source_number], binding)
+                  for number, binding in bindings.items()}
+        try:
+            answers = self._saved_answers(quiz, bindings, actual)
+        except BrowserError:
+            return None
+        self._quiz, self._bindings, self._last_score = quiz, bindings, score
+        return quiz, answers, self._read_assessment_review(False, cached=cached)
 
     def assessment_steps(self):
         nav = self._nav()
@@ -730,18 +923,20 @@ class NetAcadBrowser(EdgeBrowser):
         widget = self._frame().locator(item['tag']+'[sgpulse-type="component"]'+self._selector(item['id']))
         if widget.count() != 1:
             return None
-        raw = self._read_widget_ready(widget)
-        # 不为历史图片题切屏截图；需要时在最终复核阶段一次补齐。
-        if raw is None or raw['images']:
+        raw = self._read_widget_ready(widget, capture_image=True)
+        # 单图的像素已就绪时直接使用页面缓存，不为旧题重新切页截图。
+        if raw is None or (raw['images'] and not raw['imagePng']):
             return None
         questions, bindings = [], {}
-        self._extract_widgets(number,[widget],questions,bindings)
+        self._append_widget(number, raw, raw['imagePng'], questions, bindings)
         quiz = Quiz(len(questions),dict(Counter(q.kind.value for q in questions)),questions)
-        actual = {n:self._proofs[binding][0] for n,binding in bindings.items()}
+        actual = {n: self._selected(raw, binding) for n, binding in bindings.items()}
         try:
             answers = self._saved_answers(quiz,bindings,actual)
         except BrowserError:
             return None
+        for n, binding in bindings.items():
+            self._proofs[binding] = (actual[n], tuple(raw['verification']))
         return quiz, bindings, answers
 
     def _read_assessment_step(self, number):
@@ -920,50 +1115,65 @@ class NetAcadBrowser(EdgeBrowser):
         for widget in widgets:
             self._check_stopped()
             first_number = len(questions) + 1
-            raw = self._wait(lambda: self._read_widget_ready(widget), "题干、图片或选项未加载完整，已暂停。")
-            screenshot = ""
-            if raw["images"]:
-                screenshot = base64.b64encode(widget.screenshot(timeout=5000)).decode("ascii")
-            if raw["tag"] == "OBJECT-MATCHING-VIEW":
-                if not raw["categories"] or not raw["matches"] or len(raw["matches"]) > 26:
-                    raise BrowserError("配对题的类别或选项未提取完整。")
-                options = tuple(item["text"] for item in raw["matches"])
-                if len(set(options)) != len(options):
-                    raise BrowserError("配对题选项文字重复，不能可靠复核。")
-                categories = tuple(item['text'] for item in raw['categories'])
-                category_ids = tuple(item['id'] for item in raw['categories'])
-                group_identity = ('matching', *sorted(categories), *raw['resources'])
-                # 将一组配对分解为逐类别的单选；仍由适配器检查整组一一对应。
-                for category, item in enumerate(raw["categories"]):
-                    number = len(questions) + 1
-                    stem = f'{raw["stem"]}\n配对类别：{item["text"]}。为此类别选择对应选项；同组类别不能使用重复选项。'
-                    context = f'仅为类别“{item["text"]}”选择右侧对应选项。选项顺序：' + str(dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", options)))
-                    identity = group_identity
-                    if categories.count(item['text']) > 1 and item['id'] is not None:
-                        identity += (raw['id'], item['id'])
-                    questions.append(Question(number, QuestionType.SINGLE, stem,
-                        [Option(chr(65+i), text) for i, text in enumerate(options)],
-                        has_images=bool(raw["images"]), screenshot_b64=screenshot, image_input=True,
-                        visual_context=context, memory_identity=identity))
-                    bindings[number] = _Binding(source_number, raw["id"], category, options, raw["stem"],
-                                                categories, category_ids)
-            elif raw["tag"] == "MATCHING-VIEW":
-                self._extract_dropdowns(source_number, raw, screenshot, questions, bindings)
-            else:
-                options = tuple(o["text"] for o in raw["options"])
-                number = len(questions) + 1
-                kind = QuestionType.MULTIPLE if all(o["multiple"] for o in raw["options"]) else QuestionType.SINGLE
-                questions.append(Question(number, kind, raw["stem"],
-                    [Option(chr(65+i), text) for i, text in enumerate(options)],
-                    has_images=bool(raw["images"]), screenshot_b64=screenshot, image_input=True,
-                    visual_context="截图选项按以下字母映射作答：" + str(dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", options))),
-                    required_choices=self._required_choices(raw["stem"]) if kind == QuestionType.MULTIPLE else 1,
-                    memory_identity=tuple(raw['resources'])))
-                bindings[number] = _Binding(source_number, raw["id"], None, options, raw["stem"])
-            # 提取时已经读到真实选中状态；未发生变化时无需再切题读取一遍。
+            raw = self._wait(lambda: self._read_widget_ready(widget, capture_image=True),
+                             "题干、图片或选项未加载完整，已暂停。")
+            screenshot = raw['imagePng']
+            if raw['images'] and not screenshot:
+                screenshot = base64.b64encode(widget.screenshot(timeout=5000)).decode('ascii')
+            self._append_widget(source_number, raw, screenshot, questions, bindings)
+            # 提取时已读取选中状态，DOM 未发生变化时复用凭据。
             for number in range(first_number, len(questions) + 1):
                 binding = bindings[number]
                 self._proofs[binding] = (self._selected(raw, binding), tuple(raw['verification']))
+
+    def _append_widget(self, source_number, raw, screenshot, questions, bindings):
+        if raw["tag"] == "OBJECT-MATCHING-VIEW":
+            if not raw["categories"] or not raw["matches"] or len(raw["matches"]) > 26:
+                raise BrowserError("配对题的类别或选项未提取完整。")
+            options = tuple(item["text"] for item in raw["matches"])
+            categories = tuple(item['text'] for item in raw['categories'])
+            category_ids = tuple(item['id'] for item in raw['categories'])
+            group_identity = ('matching', *sorted(categories), *raw['resources'])
+            option_ids = ()
+            labels = options
+            hint = ''
+            if len(set(options)) != len(options):
+                option_ids = tuple(item['id'] for item in raw['matches'])
+                if not all(option_ids) or len(set(option_ids)) != len(options):
+                    raise BrowserError("配对题的同名选项缺少唯一标识，无法可靠填写。")
+                same_text = {label: sorted(item_id for current, item_id in zip(options, option_ids) if current == label)
+                             for label, count in Counter(options).items() if count > 1}
+                labels = tuple(f'{label}（同名选项 {same_text[label].index(item_id) + 1}）' if label in same_text else label
+                               for label, item_id in zip(options, option_ids))
+                group_identity += (raw['id'], *sorted(option_ids))
+                hint = ' 右侧同名选项是不同位置。同一网页题的所有类别要一起考虑，每个位置最多使用一次。'
+            # 将一组配对分解为逐类别的单选；仍由适配器检查整组一一对应。
+            for category, item in enumerate(raw["categories"]):
+                number = len(questions) + 1
+                stem = f'{raw["stem"]}\n配对类别：{item["text"]}。为此类别选择对应选项；同组类别不能使用重复选项。' + hint
+                context = f'仅为类别“{item["text"]}”选择右侧对应选项。' + hint + ' 选项顺序：' + str(dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", labels)))
+                identity = group_identity
+                if categories.count(item['text']) > 1 and item['id'] is not None:
+                    identity += (raw['id'], item['id'])
+                questions.append(Question(number, QuestionType.SINGLE, stem,
+                    [Option(chr(65+i), text) for i, text in enumerate(labels)],
+                    has_images=bool(raw["images"]), screenshot_b64=screenshot, image_input=True,
+                    visual_context=context, memory_identity=identity))
+                bindings[number] = _Binding(source_number, raw["id"], category, options, raw["stem"],
+                                            categories, category_ids, option_ids=option_ids)
+        elif raw["tag"] == "MATCHING-VIEW":
+            self._extract_dropdowns(source_number, raw, screenshot, questions, bindings)
+        else:
+            options = tuple(o["text"] for o in raw["options"])
+            number = len(questions) + 1
+            kind = QuestionType.MULTIPLE if all(o["multiple"] for o in raw["options"]) else QuestionType.SINGLE
+            questions.append(Question(number, kind, raw["stem"],
+                [Option(chr(65+i), text) for i, text in enumerate(options)],
+                has_images=bool(raw["images"]), screenshot_b64=screenshot, image_input=True,
+                visual_context="截图选项按以下字母映射作答：" + str(dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", options))),
+                required_choices=self._required_choices(raw["stem"]) if kind == QuestionType.MULTIPLE else 1,
+                memory_identity=tuple(raw['resources'])))
+            bindings[number] = _Binding(source_number, raw["id"], None, options, raw["stem"])
 
     @staticmethod
     def _dropdown_structure(raw):
@@ -993,25 +1203,30 @@ class NetAcadBrowser(EdgeBrowser):
                 source_number, raw['id'], None, options, raw['stem'], dropdown_row=row, dropdown_rows=rows,
             )
 
-    def _read_widget_ready(self,widget):
+    def _read_widget_ready(self, widget, *, capture_image=False):
         self._guard_frames.add(self._frame())
-        raw = widget.evaluate(selection_guard.guarded_reader(_WIDGET_JS),self._guard_key)
+        reader = _READ_WIDGET_WITH_IMAGE if capture_image else selection_guard.guarded_reader(_WIDGET_JS)
+        raw = widget.evaluate(reader, self._guard_key)
+        return raw if self._widget_ready(raw) else None
+
+    @classmethod
+    def _widget_ready(cls, raw):
         if not raw["stem"] or not raw["imagesReady"]:
-            return None
+            return False
         if raw["tag"] == "MCQ-VIEW" and (len(raw["options"]) < 2 or len(raw["options"]) > 26 or any(not o["text"] for o in raw["options"])):
-            return None
+            return False
         if raw["options"] and any(o["declaredCount"] and o["declaredCount"] != len(raw["options"]) for o in raw["options"]):
-            return None
+            return False
         if raw["options"] and len({o["multiple"] for o in raw["options"]}) != 1:
-            return None
+            return False
         if raw["tag"] == "OBJECT-MATCHING-VIEW" and (
                 not raw["categories"] or not raw["matches"] or
                 any(not c["text"] or not c["letter"] for c in raw["categories"]) or
                 any(not o["text"] for o in raw["matches"])):
-            return None
-        if raw["tag"] == "MATCHING-VIEW" and not self._dropdown_structure(raw):
-            return None
-        return raw
+            return False
+        if raw["tag"] == "MATCHING-VIEW" and not cls._dropdown_structure(raw):
+            return False
+        return True
 
     @staticmethod
     def _required_choices(stem):
@@ -1067,6 +1282,32 @@ class NetAcadBrowser(EdgeBrowser):
             category_ids = tuple(c['id'] for c in raw['categories'])
             if categories != binding.categories or category_ids != binding.category_ids:
                 raise BrowserError("配对类别已变化，已禁止填写和提交。")
+            if binding.option_ids and tuple(o['id'] for o in raw['matches']) != binding.option_ids:
+                raise BrowserError("配对题的同名选项位置已变化，已禁止填写和提交。")
+
+    def resolve_matching_answers(self, quiz, answers, fixed):
+        from .answers import normalize_answer
+
+        groups = {}
+        for number, binding in self._bindings.items():
+            if binding.option_ids:
+                groups.setdefault(binding.widget_id, []).append(number)
+        for numbers in groups.values():
+            reserved = {answers[number] for number in numbers}
+            assigned = set()
+            for number in sorted(numbers, key=lambda number: number not in fixed):
+                chosen = answers[number]
+                if chosen in assigned and number not in fixed:
+                    options = self._bindings[number].option_texts
+                    label = options[ord(chosen) - 65]
+                    for index, option in enumerate(options):
+                        letter = chr(65 + index)
+                        if option == label and letter not in reserved and normalize_answer(quiz.questions[number - 1], letter):
+                            answers[number] = chosen = letter
+                            reserved.add(letter)
+                            break
+                assigned.add(chosen)
+        return answers
 
     def fill_answers(self, answers):
         if set(answers) != set(self._bindings):
@@ -1247,13 +1488,14 @@ class NetAcadBrowser(EdgeBrowser):
         labels = [category['text'] for category in categories]
         options = [option['text'] for option in raw['matches']]
         rows = raw['pairRows']
+        option_counts = Counter(options)
         if (not rows or Counter(label for label, _ in rows) != Counter(labels) or
-                len(set(options)) != len(options) or len({choice for _, choice in rows}) != len(rows) or
-                any(choice not in options for _, choice in rows)):
+                Counter(choice for _, choice in rows) - option_counts):
             return {}
 
+        letters = {choice: chr(65 + i) for i, choice in enumerate(options) if option_counts[choice] == 1}
         choices = {label: choice for label, choice in rows if labels.count(label) == 1}
-        answers = {i: chr(65 + options.index(choices[label])) for i, label in enumerate(labels) if label in choices}
+        answers = {i: letters[choices[label]] for i, label in enumerate(labels) if choices.get(label) in letters}
         if len(answers) == len(categories):
             return answers
 
@@ -1264,7 +1506,7 @@ class NetAcadBrowser(EdgeBrowser):
                 any(category['id'] != index or rows[int(index)][0] != category['text']
                     for category, index in zip(categories, indices))):
             return answers
-        return {i: chr(65 + options.index(rows[int(index)][1])) for i, index in enumerate(indices)}
+        return {i: letters[rows[int(index)][1]] for i, index in enumerate(indices) if rows[int(index)][1] in letters}
 
     @staticmethod
     def _review_dropdown_answers(raw):
@@ -1279,39 +1521,61 @@ class NetAcadBrowser(EdgeBrowser):
         if len(labels) != len(set(labels)):
             return {}
         by_label = {}
+        unmatched = {}
         for cells in table[1:]:
             if len(cells) != len(headings) or any(tag != 'TD' for tag, _ in cells):
                 return {}
             for (_, label), choice in zip(cells, headings):
                 if not label:
                     continue
-                if label in by_label or label not in labels:
+                if label in by_label or label in unmatched:
                     return {}
-                by_label[label] = choice
-        if set(by_label) != set(labels) or any(by_label[row['label']] not in row['options'] for row in rows):
+                if label in labels:
+                    by_label[label] = choice
+                else:
+                    unmatched[label] = choice
+        if any(label in by_label and by_label[label] not in row['options'] for label, row in zip(labels, rows)):
             return {}
-        return {i: chr(65 + row['options'].index(by_label[row['label']])) for i, row in enumerate(rows)}
+        missing = set(labels) - by_label.keys()
+        # 解析表有时将一项题干写错。其他行均吻合且只剩一行一格时，按表格的完整对应关系确认。
+        if by_label and len(missing) == len(unmatched) == 1:
+            label = next(iter(missing))
+            choice = next(iter(unmatched.values()))
+            if choice in rows[labels.index(label)]['options']:
+                by_label[label] = choice
+        return {i: chr(65 + row['options'].index(by_label[row['label']]))
+                for i, row in enumerate(rows) if row['label'] in by_label}
 
     def review_assessment(self):
         if self._last_score is None:
             raise BrowserError("本轮成绩未知，未打开错题重做。")
+        cached = self._result_widgets(self._last_score)
+        if cached and {binding.source_number for binding in self._bindings.values()} == cached.keys():
+            return self._read_assessment_review(False, cached=cached)
         return self._read_assessment_review(self._open_review())
 
-    def _read_assessment_review(self, use_result_navigation):
+    def _read_assessment_review(self, use_result_navigation, *, cached=None):
         wrong, correct, uncertain, ungraded = [], [], [], []
         feedback = {}
         published = {}
         grades={}
         for number, binding in self._bindings.items():
+            self._check_stopped()
             key=(binding.source_number,binding.widget_id)
             if key not in grades:
-                widget, raw = self._binding_widget(binding)
-                def graded():
-                    raw=widget.evaluate(_WIDGET_JS)
+                if cached:
+                    raw = cached[binding.source_number]
+                    if raw['id'] != binding.widget_id:
+                        raise BrowserError("成绩页的题目组件与刚提交的试卷不一致，已暂停。")
                     self._check_binding_structure(raw, binding)
-                    return raw if raw['correct'] or raw['wrong'] else None
-                if not use_result_navigation:
-                    raw = self._wait(graded,'未读取到本轮逐题判定，已暂停，未重做。')
+                else:
+                    widget, raw = self._binding_widget(binding)
+                    def graded():
+                        raw=widget.evaluate(_WIDGET_JS)
+                        self._check_binding_structure(raw, binding)
+                        return raw if raw['correct'] or raw['wrong'] else None
+                    if not use_result_navigation:
+                        raw = self._wait(graded,'未读取到本轮逐题判定，已暂停，未重做。')
                 if binding.dropdown_row is not None:
                     published_rows = self._review_dropdown_answers(raw)
                 else:
@@ -1356,10 +1620,13 @@ class NetAcadBrowser(EdgeBrowser):
                 correct.append(number)
         return AssessmentReport(self._last_score, tuple(wrong), feedback, reviewed=True,
                                 correct_numbers=tuple(correct),uncertain_wrong_numbers=tuple(uncertain),
-                                correct_answers=published, ungraded_numbers=tuple(ungraded))
+                                correct_answers=published, ungraded_numbers=tuple(ungraded),
+                                source_wrong_numbers=tuple(dict.fromkeys(self._bindings[n].source_number for n in wrong)))
 
     def restart_assessment(self):
         self._check_course_relaunch()
+        if self.dry_run:
+            raise BrowserError("测试模式不会重置或启动计时考试。")
         if not self._nav():
             for binding in self._unique_bindings():
                 widget, _ = self._binding_widget(binding)
@@ -1372,14 +1639,33 @@ class NetAcadBrowser(EdgeBrowser):
             self._proofs.clear()
             self._deferred_prefix_count = 0
             return
-        self._click(self._final_navigation())
+        if self._result() != self._last_score:
+            self._click(self._final_navigation())
         self._wait(lambda: self._last_score is not None and self._result() == self._last_score,
                    "未回到本轮成绩页，已暂停，未重置。")
+        before = self._exam_directory()
         self._click(self._result_reset())
-        self._wait(lambda: self._result() is None, "重做后旧成绩未消失，已暂停。")
         self._bindings = {}
         self._quiz = None
-        self.open_assessment()
+        self._clear_assessment_round()
+
+        def ready():
+            self._check_course_relaunch()
+            if self._result() is not None or self._has_results_navigation():
+                return None
+            if self._nav_snapshot():
+                return ('question', None) if self._new_first_question_ready() else None
+            start = self._enabled_exam_start()
+            return ('start', start) if start is not None else None
+
+        stage, start = self._wait(ready, "重置后未出现可用的开始按钮或新一轮第 1 题，已暂停。")
+        current = self._exam_directory()
+        if (current['id'], current['title']) != (before['id'], before['title']):
+            raise BrowserError("重置后当前考试目录项已变化，已暂停。")
+        if stage == 'start':
+            self._start_assessment(start)
+        else:
+            self._nav()
 
     def _unique_bindings(self):
         return list({b.widget_id: b for b in self._bindings.values()}.values())

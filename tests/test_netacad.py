@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 
@@ -8,6 +10,7 @@ from autoquiz.browser import BrowserError, BrowserStopped
 from autoquiz.course import CourseWorkflow
 from autoquiz.netacad import NetAcadBrowser
 from autoquiz.netacad_probe import STRUCTURE_JS
+from autoquiz.retry_memory import RetryMemory
 
 
 OUTER = """<meta charset="utf-8"><div id="course-outline"><button role="treeitem" id="submodule-button-exam"
@@ -63,7 +66,8 @@ onchange="document.querySelector('.adaptive-assessment-submit').classList.toggle
   document.getElementById('final').style.display='none';setTimeout(()=>{document.getElementById('score').textContent=forceScore??100;
   document.getElementById('results').style.display='block';document.getElementById('finalnav').textContent='结果页面';},150);};
  window.review=()=>{reviewMode=true;showQuestion(1);};
- window.resetExam=()=>{window.round++;choice='';pairs=['',''];reviewMode=false;document.getElementById('confirm-exam').checked=false;showQuestion(1);};
+ window.resetExam=()=>{window.round++;choice='';pairs=['',''];reviewMode=false;document.getElementById('confirm-exam').checked=false;
+  const finalNav=document.getElementById('finalnav');if(finalNav)finalNav.textContent='提交页面';showQuestion(1);};
  showQuestion(1);
 </script>"""
 
@@ -73,6 +77,7 @@ DROPDOWN_WIDGET = r"""() => {
   window.dropdownSelections = {};
   window.dropdownClicks = 0;
   window.dropdownFeedbackIncomplete = false;
+  window.dropdownFeedbackTypo = false;
   window.showQuestion = n => {
     original(n);
     if (n !== 2) return;
@@ -126,7 +131,7 @@ DROPDOWN_WIDGET = r"""() => {
         <table class="table-feedback">
           <tr><th>蓝色</th><th>绿色</th><th>红色</th></tr>
           <tr><td>项目甲</td><td></td><td>项目丙</td></tr>
-          ${dropdownFeedbackIncomplete?'':'<tr><td>项目乙</td><td></td><td></td></tr>'}
+          ${dropdownFeedbackIncomplete?'':`<tr><td>${dropdownFeedbackTypo?'项目':'项目乙'}</td><td></td><td></td></tr>`}
         </table></div>`;
     }
   };
@@ -171,6 +176,73 @@ class NetAcadBrowserTests(unittest.TestCase):
         self.assertEqual([o.text for o in quiz.questions[2].options], ["选项一","选项二"])
         self.adapter.fill_answers({1:"B",2:"A",3:"B"})
         self.assertEqual(self.adapter.selected_answers(), {1:"B",2:"A",3:"B"})
+
+    def test_question_navigation_moves_button_away_from_course_outline(self):
+        self.frame.evaluate("""() => {
+          const nav=document.querySelector('nav');
+          const target=nav.querySelector('button[aria-label$="Question 2"]');
+          target.classList.add('block-button');
+          nav.style.cssText='display:flex;width:400px;overflow-x:auto';
+          for (const button of nav.children) button.style.flex='0 0 80px';
+          for (const index of [0,1]) {
+            const gap=document.createElement('span');
+            gap.style.flex='0 0 500px';
+            if (!index) target.before(gap);
+            else nav.append(gap);
+          }
+          nav.scrollLeft=520;
+          const cover=document.createElement('div');
+          cover.className='split-pane-pane';
+          cover.style.cssText='position:fixed;z-index:10;left:0;top:0;width:160px;height:100vh';
+          document.body.append(cover);
+        }""")
+        control = self.frame.get_by_role("button",name="unanswered Question 2")
+        self.assertTrue(control.evaluate("""el => {
+          const r=el.getBoundingClientRect();
+          return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2).matches('.split-pane-pane');
+        }"""))
+        self.assertEqual(len(self.adapter._go_question(2)), 1)
+        self.assertEqual(self.frame.evaluate("question"), 2)
+
+    def test_option_is_selectable_when_toolbar_covers_click_center_or_whole_option(self):
+        for cover_height, expected_keypresses in ((108,0),(225,1)):
+            with self.subTest(cover_height=cover_height):
+                self.frame.evaluate("""height => {
+                  document.querySelector('assessment-toolbar-view')?.remove();
+                  window.choice='';window.choiceClicks=0;window.spacePresses=0;
+                  showQuestion(1);
+                  const option=article.shadowRoot.querySelector('mcq-view').shadowRoot.querySelectorAll('.mcq__item')[1];
+                  option.style.cssText='position:absolute;left:200px;bottom:10px;width:300px;height:160px;box-sizing:border-box';
+                  option.tabIndex=0;
+                  option.onkeydown=(e)=>{
+                    if (e.code==='Space') {
+                      spacePresses++;
+                      e.preventDefault();
+                      option.click();
+                    }
+                  };
+                  const toolbar=document.createElement('assessment-toolbar-view');
+                  toolbar.style.cssText='position:fixed;z-index:10;bottom:0;left:0;width:100%;height:'+height+'px';
+                  document.body.append(toolbar);
+                }""",cover_height)
+                target=self.frame.locator('.mcq__item').nth(1)
+                self.assertTrue(target.evaluate("""el => {
+                  const r=el.getBoundingClientRect();
+                  return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2).matches('assessment-toolbar-view');
+                }"""))
+                self.adapter._click(target)
+                self.assertEqual(self.frame.evaluate('[choice,choiceClicks,spacePresses,submitClicks]'),
+                                 ['B',1,expected_keypresses,0])
+
+    def test_unrecognized_overlay_remains_a_pause_without_mouse_or_keyboard_activation(self):
+        self.frame.evaluate("""() => {
+          const overlay=document.createElement('div');
+          overlay.style.cssText='position:fixed;z-index:100;inset:0';
+          document.body.append(overlay);
+        }""")
+        with self.assertRaisesRegex(BrowserError,'已暂停'):
+            self.adapter._click(self.frame.locator('.mcq__item').nth(1))
+        self.assertEqual(self.frame.evaluate('choiceClicks'),0)
 
     def test_dropdown_reads_closed_menus_and_allows_repeated_choices(self):
         self.frame.evaluate(DROPDOWN_WIDGET)
@@ -237,9 +309,52 @@ class NetAcadBrowserTests(unittest.TestCase):
         self.adapter.extract_assessment()
         self.adapter._last_score = 75
         report = self.adapter.review_assessment()
-        self.assertEqual(report.wrong_numbers, (2,3,4))
-        self.assertEqual(report.uncertain_wrong_numbers, (2,3,4))
+        self.assertEqual(report.wrong_numbers, (3,))
+        self.assertEqual(report.uncertain_wrong_numbers, (3,))
+        self.assertEqual(report.correct_numbers, (1, 2, 4))
         self.assertEqual(report.correct_answers, {})
+
+    def test_result_review_saves_dropdown_correction_before_returning_and_resetting(self):
+        self.page.locator('#course-outline').evaluate(
+            "el=>el.insertAdjacentHTML('afterbegin','<button id=node-button-exam></button>')")
+        self.frame.evaluate(DROPDOWN_WIDGET)
+        self.frame.evaluate("""() => {
+          const originalReset = resetExam;
+          const originalSubmit = submitExam;
+          window.resetOnResults = false;
+          window.resetExam = () => {
+            resetOnResults = document.getElementById('results').style.display === 'block';
+            document.getElementById('finalnav').textContent = '提交页面';
+            dropdownSelections = {};
+            originalReset();
+          };
+          window.submitExam = () => {
+            forceScore = choice==='B' && dropdownSelections['项目甲']==='蓝色' &&
+              dropdownSelections['项目乙']==='蓝色' && dropdownSelections['项目丙']==='红色' ? 100 : 75;
+            if (forceScore === 100) parent.document.querySelector('#course-outline img').alt='completed';
+            originalSubmit();
+          };
+          reviewMode=true; choice='B'; dropdownFeedbackTypo=true;
+          dropdownSelections={'项目甲':'蓝色','项目乙':'红色','项目丙':'红色'};
+          document.getElementById('finalnav').textContent='结果页面';
+          document.getElementById('score').textContent=75;
+          finalPage();
+        }""")
+        original_restart = self.adapter.restart_assessment
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'answers.sqlite3'
+
+            def restart():
+                scope = self.adapter.assessment_storage_key(self.adapter.current_node())
+                saved = RetryMemory(path, scope)
+                self.assertEqual(saved.prepare(self.adapter._quiz)[1], {1:'B', 2:'B', 3:'B', 4:'A'})
+                original_restart()
+
+            with patch.object(self.adapter, 'restart_assessment', side_effect=restart) as reset:
+                workflow = CourseWorkflow(self.adapter, None, dry_run=False, answer_memory_path=path)
+                self.assertEqual(workflow.run().submitted, 1, workflow.last_error)
+                reset.assert_called_once()
+        self.assertEqual(self.frame.evaluate('[resetOnResults,round,submitClicks]'), [True,1,1])
 
     def checkpoint_outline(self):
         self.page.locator('#course-outline').evaluate("""root=>root.innerHTML=`
@@ -265,6 +380,16 @@ class NetAcadBrowserTests(unittest.TestCase):
         self.assertEqual(node.status,'pending')
         self.assertEqual(self.adapter._completion_status(node),'pending')
         self.assertEqual(self.frame.evaluate('submitClicks'),0)
+
+    def test_question_navigation_can_belong_to_either_checkpoint_or_lesson_check(self):
+        self.checkpoint_outline()
+        self.assertEqual(self.adapter.assessment_activity(), 'exam')
+        self.page.locator('#submodule-button-checkpoint .subModuleName--test').evaluate("""el => {
+          el.setAttribute('title', '12.1.3 检查您的理解水平');
+        }""")
+        self.assertEqual(self.adapter.assessment_activity(), 'check')
+        with patch.object(self.adapter, '_result', return_value=100):
+            self.assertIsNone(self.adapter.assessment_activity())
 
     def test_two_selected_exam_containers_pause_without_starting_or_submitting(self):
         self.checkpoint_outline()
@@ -680,6 +805,81 @@ class NetAcadBrowserTests(unittest.TestCase):
         self.assertEqual(stats.submitted,1)
         self.assertEqual(len(solver.calls),1)
         self.assertEqual(self.frame.evaluate('[choice,pairs,submitClicks,round]'),['B',['A','B'],1,1])
+
+    def test_checkpoint_reuses_all_cached_result_answers_including_image_and_published_pairs(self):
+        self.page.locator('#course-outline').evaluate(
+            "el=>el.insertAdjacentHTML('afterbegin','<button id=node-button-exam></button>')")
+        self.frame.evaluate("""() => {
+          const originalShow = showQuestion;
+          const originalReset = resetExam;
+          const originalSubmit = submitExam;
+          const answers = document.createElement('div');
+          answers.style.cssText='position:absolute;top:2000px;width:800px';
+          document.body.append(answers);
+          window.oldQuestionClicks=0;
+          window.oldReviewClicks=0;
+          window.beforeReset=null;
+          window.showQuestion=n=>{
+            originalShow(n);
+            const component=article.shadowRoot.querySelector('[sgpulse-type="component"]');
+            const root=component.shadowRoot;
+            const inner=root.querySelector('.component__inner');
+            inner.insertAdjacentHTML('afterbegin', '<div class="component__title-inner">问题 '+n+'</div>');
+            if (n===1) {
+              const body=root.querySelector('base-view').shadowRoot.querySelector('.component__body');
+              const img=document.createElement('img');
+              img.src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a+1sAAAAASUVORK5CYII=';
+              img.width=50;
+              img.height=50;
+              body.append(img);
+            } else if (reviewMode) {
+              root.querySelector('.component__widget').className='component__widget is-submitted show-user-answer';
+              inner.insertAdjacentHTML('beforeend', '<div class="component__feedback-content"><table class="table-feedback">'+
+                '<tr><td>类别甲</td><td>选项一</td></tr><tr><td>类别乙</td><td>选项二</td></tr></table></div>');
+            }
+          };
+          document.querySelector('nav').addEventListener('click', event=>{
+            if (!round && /^Q\\d+$/.test(event.target.textContent.trim())) oldQuestionClicks++;
+          });
+          document.querySelector('#results button[onclick="review()"]').onclick=()=>oldReviewClicks++;
+          window.resetExam=()=>{
+            beforeReset=[oldQuestionClicks, oldReviewClicks, finalClicks];
+            answers.remove();
+            document.getElementById('finalnav').textContent='提交页面';
+            originalReset();
+          };
+          window.submitExam=()=>{
+            forceScore=choice==='B' && pairs.join('')==='AB' ? 100 : 50;
+            if (forceScore===100) parent.document.querySelector('#course-outline img').alt='completed';
+            originalSubmit();
+          };
+          choice='B';
+          pairs=['B','A'];
+          reviewMode=true;
+          for (const number of [1,2]) {
+            showQuestion(number);
+            answers.append(article.shadowRoot.querySelector('[sgpulse-type="component"]'));
+          }
+          document.getElementById('finalnav').textContent='结果页面';
+          document.getElementById('score').textContent=50;
+          finalPage();
+        }""")
+        self.frame.locator('.component__body img').wait_for(state='attached')
+        self.frame.wait_for_function("""() => {
+          const img=document.querySelector('mcq-view').shadowRoot.querySelector('base-view').shadowRoot.querySelector('img');
+          return img.complete && img.naturalWidth>0;
+        }""")
+
+        def solve(_quiz):
+            self.fail('already confirmed answers should be reused without API calls')
+
+        solver = type('Solver', (), {'solve':staticmethod(solve)})()
+        messages = []
+        with patch('autoquiz.netacad._WAIT', 3):
+            workflow = CourseWorkflow(self.adapter, solver, dry_run=False, logger=messages.append)
+            self.assertEqual(workflow.run().submitted, 1, workflow.last_error)
+        self.assertIn('已定位错题：2', messages)
+        self.assertEqual(self.frame.evaluate('[beforeReset,round,submitClicks]'), [[0,0,1],1,1])
 
     def show_failed_lesson_result(self, *, hide_grades):
         self.page.locator('#course-outline').evaluate(
